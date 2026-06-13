@@ -21,15 +21,15 @@
 
 라이브 세션 루프([session_engine.rs:122](../../../src-tauri/src/services/session_engine.rs))는 `filter_confirmed_candles`로 형성 중 봉을 버리고 **마감된 봉만** 본다. 따라서 "봉 i 안에서 시가매수·종가매도"(인트라바 왕복)는 라이브에서 재현 불가하다. **백테스트와 라이브를 동일하게** 맞추기 위해 V7의 실행 의미를 다음으로 못박는다:
 
-> **결정은 봉 `i`(확정봉)까지의 피처로 → 봉 `i+1`에 진입 → 봉 `i+1`을 1봉 보유 후 청산.**
+> **결정은 봉 `i`(확정봉)까지의 피처로 → 봉 `i+1` 시가에 진입 → 봉 `i+2` 시가에 청산(1봉 보유).**
 
-이는 기존 모든 전략이 따르는 "확정봉 신호 → 다음 봉에서 주문 체결" 모델과 동일하므로, 기존 세션 루프·주문 경로를 그대로 쓴다. 백테스트도 같은 규칙으로 시뮬레이션하므로 백테스트≡라이브.
+청산을 `open_{i+2}`로 두는 이유: 라이브는 매수·매도 모두 호가(orderbook best_bid, maker)로 체결되고([session_engine.rs:496-508](../../../src-tauri/src/services/session_engine.rs)) 매도는 다음 사이클에 나간다. `close_{i+1}` 청산은 **실현 불가한 백테스트 프록시**이므로 채택하지 않는다. `open_{i+1}→open_{i+2}`는 매수·매도가 모두 "다음 봉 시가 부근 체결"이라 라이브 프록시 수준이 동일 → 백테스트≡라이브. 이는 기존 전략이 따르는 "확정봉 신호 → 다음 봉 체결" 모델과 같은 클래스다.
 
 ## 라이브 계약 — `signal_log` / `last_*` (중요)
 
 세션 라이브는 `get_latest_signal`이 아니라 **`run_simulation` 결과의 `signal_log`와 `last_*` 필드**로 실거래 신호를 해석한다([session_engine.rs:140](../../../src-tauri/src/services/session_engine.rs) `run_simulation` → [:256](../../../src-tauri/src/services/session_engine.rs) `last_signal_from_simulation(&result)` → [:285](../../../src-tauri/src/services/session_engine.rs) `signal_log` 영속화). 따라서 V7의 `run_simulation`은 기존 전략과 동일하게 다음을 반드시 채운다:
 
-- `signal_log`: 매 봉의 신호 시퀀스 + buy/sell **전이**를 정확히 기록 (기존 `core::engine::push_signal` 재사용)
+- `signal_log`: **전이 로그**(기존 `core::engine::push_signal`은 신호 타입이 **바뀔 때만** append — 매 봉 상태가 아님). V7은 buy 전이를 봉 `i+1`, sell 전이를 봉 `i+2`에 기록(서로 다른 index라야 단일-position 모델에서 두 전이가 표현됨)
 - `last_position` (0/1), `last_buy_price`, `last_signal_type`, `trades`(`TradeRecord`)
 
 `get_latest_signal`도 트레이트 요구상 구현하되(백테스트 페이지 단건 조회 호환), 라이브 정합성의 단일 출처는 `run_simulation`이다.
@@ -60,11 +60,11 @@
 
 ### 결정 인덱스 / 학습-전진 분리 (off-by-one 명시)
 
-- **결정 인덱스 `i`**: 봉 `i`까지 확정된 시점의 결정. 유효 범위 `1 ≤ i ≤ len-2` (피처는 `i, i-1`을, 라벨/청산은 `i+1`을 필요로 함).
-- **라벨** `y_i = 1 if close_{i+1} > open_{i+1} else 0` (진입할 봉 `i+1`이 양봉인가).
+- **결정 인덱스 `i`**: 봉 `i`까지 확정된 시점의 결정. 유효 범위 `1 ≤ i ≤ len-3` (피처는 `i, i-1`을, 진입은 `open_{i+1}`, 청산은 `open_{i+2}`를 필요로 함 → `i+2 ≤ len-1`).
+- **라벨** `y_i = 1 if open_{i+2} > open_{i+1} else 0` (실현 가능한 1봉 보유 수익이 양인가).
 - `split = floor(len * v7_train_ratio)` (양쪽 모두 최소 표본 보장하도록 clamp).
 - **학습 표본**: `i ∈ [1, split)`.
-- **전진(거래 결정) 표본**: `i ∈ [split, len-2]`. 결정 `i`가 참이면 **봉 `i+1`에서 거래**.
+- **전진(거래 결정) 표본**: `i ∈ [split, len-3]`. 결정 `i`가 참이면 **봉 `i+1` 시가 진입 → 봉 `i+2` 시가 청산**.
 
 ### 피처 (9종 고정, 전부 결정 시점 `i`에 확정된 값)
 
@@ -78,7 +78,7 @@
 8. PSY_day (봉 `i`)
 9. Stoch %K (봉 `i`)
 
-> 미래 봉(`i+1`)의 어떤 값도 피처에 쓰지 않는다(라벨 전용). 학습 구간 평균·표준편차로 z-score 표준화하며, 표준편차 0 피처는 0으로 처리.
+> 미래 봉(`i+1`, `i+2`)의 어떤 값도 피처에 쓰지 않는다(진입가·청산가·라벨 전용). 학습 구간 평균·표준편차로 z-score 표준화하며, 표준편차 0 피처는 0으로 처리.
 
 ### 로지스틱 회귀 (Rust 순수 구현, 의존성 없음)
 
@@ -89,8 +89,8 @@
 
 ### 진입 규칙 / 수익 단위 (% vs 분수 명시)
 
-- 결정 `i`에서 `P > v7_prob_threshold`면 봉 `i+1` 진입(1봉 보유), 아니면 관망.
-- **`TradeRecord.pnl_pct`는 분수(gross, 수수료 미차감)**: `(close_{i+1} - open_{i+1}) / open_{i+1}` (예: 0.01 = 1%). 기존 전략 규약과 동일.
+- 결정 `i`에서 `P > v7_prob_threshold`면 봉 `i+1` 시가 진입 → 봉 `i+2` 시가 청산, 아니면 관망.
+- **`TradeRecord.pnl_pct`는 분수(gross, 수수료 미차감)**: `(open_{i+2} - open_{i+1}) / open_{i+1}` (예: 0.01 = 1%). `buy_price = open_{i+1}`, `sell_price = open_{i+2}`. 기존 전략 규약과 동일.
 - **수익률 시계열(메트릭용)**: 거래한 봉은 `pnl_pct - 2 * v3_fee_rate`(왕복 1회), 관망 봉은 0.
 - **`SimulationResult` 단위**: `total_return`·`market_return`·`annual_return`·`avg_trade_return`은 **퍼센트(×100)**, `win_rate`도 퍼센트, `max_drawdown`도 퍼센트. 기존 전략과 동일하게 계산 로직 재사용.
 
