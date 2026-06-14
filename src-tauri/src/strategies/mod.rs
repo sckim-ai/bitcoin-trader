@@ -39,6 +39,7 @@ impl StrategyRegistry {
         );
         registry.register("V5", Box::new(enhanced_adaptive::EnhancedAdaptiveStrategy));
         registry.register("V6", Box::new(hybrid_adaptive_v6::HybridAdaptiveV6Strategy));
+        registry.register("V7", Box::new(predictive_v7::PredictiveV7Strategy));
         registry
     }
 
@@ -64,5 +65,23 @@ impl StrategyRegistry {
 impl Default for StrategyRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod registry_v7_tests {
+    use super::StrategyRegistry;
+
+    #[test]
+    fn v7_registered_and_listed() {
+        let reg = StrategyRegistry::new();
+        assert!(reg.get("V7").is_some(), "V7 not registered");
+        let names: Vec<&str> = reg.list().iter().map(|(k, _, _)| *k).collect();
+        assert!(names.contains(&"V7"));
+        let ranges = reg.get("V7").unwrap().parameter_ranges();
+        let pnames: Vec<&str> = ranges.iter().map(|r| r.name.as_str()).collect();
+        assert!(pnames.contains(&"v7_train_ratio"));
+        assert!(pnames.contains(&"v7_prob_threshold"));
+        assert!(pnames.contains(&"v7_l2_reg"));
     }
 }
