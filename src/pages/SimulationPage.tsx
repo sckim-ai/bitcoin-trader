@@ -218,7 +218,7 @@ export default function SimulationPage() {
           </Button>
           {dataRange && dataRange.count > 0 && (
             <span className="text-xs text-zinc-500">
-              Data: {dataRange.count.toLocaleString()} bars · {since || formatTs(dataRange.min_timestamp, true)} → {until || formatTs(dataRange.max_timestamp, true)}
+              Data: {dataRange.count.toLocaleString()} bars · {formatTs(dataRange.min_timestamp, true)} → {formatTs(dataRange.max_timestamp, true)} (full dataset; sim uses Since/Until window)
             </span>
           )}
           {selectedStrategy === "V3" && market === "ETH" && timeframe === "hour" &&
