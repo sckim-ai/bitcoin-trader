@@ -1,5 +1,6 @@
 pub mod enhanced_adaptive;
 pub mod hybrid_adaptive_v6;
+pub mod predictive_v7;
 pub mod regime_adaptive;
 pub mod regime_adaptive_v31;
 
