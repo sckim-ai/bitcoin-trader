@@ -141,6 +141,37 @@ impl Standardizer {
     }
 }
 
+/// 학습 구간으로 표준화 통계 + 로지스틱을 적합. 데이터 부족 시 None.
+/// 반환: (Standardizer, Logistic, split) — split 은 전진 시작 인덱스.
+fn train_model(
+    data: &[MarketData],
+    params: &TradingParameters,
+) -> Option<(Standardizer, Logistic, usize)> {
+    let len = data.len();
+    if len < 60 {
+        return None;
+    }
+    let max_i = len - 3;
+    if max_i < 2 {
+        return None;
+    }
+    let split = ((len as f64) * params.v7_train_ratio).floor() as usize;
+    let split = split.clamp(2, max_i);
+    let mut tx: Vec<[f64; N_FEAT]> = Vec::new();
+    let mut ty: Vec<f64> = Vec::new();
+    for i in 1..split {
+        tx.push(extract_features(data, i));
+        ty.push(label(data, i));
+    }
+    if tx.is_empty() {
+        return None;
+    }
+    let std = Standardizer::fit(&tx);
+    let txs: Vec<[f64; N_FEAT]> = tx.iter().map(|x| std.apply(x)).collect();
+    let model = Logistic::train(&txs, &ty, params.v7_l2_reg);
+    Some((std, model, split))
+}
+
 pub struct PredictiveV7Strategy;
 
 impl Strategy for PredictiveV7Strategy {
@@ -155,37 +186,16 @@ impl Strategy for PredictiveV7Strategy {
     fn run_simulation(&self, data: &[MarketData], params: &TradingParameters) -> SimulationResult {
         let mut result = SimulationResult::default();
         let len = data.len();
-        if len < 60 {
-            return result;
-        }
-        // 결정 인덱스 i 유효 범위: 1 ..= len-3 (진입 open_{i+1}, 청산 open_{i+2}).
+        let (std, model, split) = match train_model(data, params) {
+            Some(t) => t,
+            None => return result,
+        };
         let max_i = len - 3;
-        if max_i < 2 {
-            return result;
-        }
-        // 학습/전진 분리. 학습 [1, split), 전진 [split, max_i].
-        let split = ((len as f64) * params.v7_train_ratio).floor() as usize;
-        let split = split.clamp(2, max_i);
-
-        // ── 학습 ──
-        let mut tx: Vec<[f64; N_FEAT]> = Vec::new();
-        let mut ty: Vec<f64> = Vec::new();
-        for i in 1..split {
-            tx.push(extract_features(data, i));
-            ty.push(label(data, i));
-        }
-        if tx.is_empty() {
-            return result;
-        }
-        let std = Standardizer::fit(&tx);
-        let txs: Vec<[f64; N_FEAT]> = tx.iter().map(|x| std.apply(x)).collect();
-        let model = Logistic::train(&txs, &ty, params.v7_l2_reg);
 
         // ── 전진(거래) ──
         // 진입 e = i+1, 청산 e+1 = i+2. 1봉 보유. 보유 중 신규 진입 없음.
         let fee = params.v3_fee_rate;
         let mut position: i32 = 0;
-        let mut previous_position: i32 = 0;
         let mut buy_price = 0.0;
         let mut entry_bar: usize = 0;
         let mut exit_bar: usize = 0;
@@ -201,7 +211,7 @@ impl Strategy for PredictiveV7Strategy {
         let mut trade_returns: Vec<f64> = Vec::new();
 
         for j in (split + 1)..len {
-            previous_position = position;
+            let previous_position = position;
             let mut bar_ret = 0.0;
 
             if position == 1 && j == exit_bar {
@@ -330,7 +340,6 @@ impl Strategy for PredictiveV7Strategy {
         result.last_buy_price = buy_price;
         result.last_hold_bars = if position == 1 { 1 } else { 0 };
         result.last_signal_type = if position == 1 { "holding".into() } else { "idle".into() };
-        let _ = previous_position;
         result
     }
 
@@ -340,21 +349,39 @@ impl Strategy for PredictiveV7Strategy {
         params: &TradingParameters,
         position: &PositionState,
     ) -> TradingSignal {
-        // 라이브 정합성의 단일 출처는 run_simulation(signal_log). 여기서는 백테스트
-        // 페이지 단건 조회 호환을 위해 마지막 전이를 신호로 환산한다.
-        let meta = HashMap::new();
-        if data.len() < 60 {
-            return TradingSignal { signal_type: SignalType::Hold, confidence: None, metadata: meta };
+        let mut metadata = HashMap::new();
+        let (std, model, _split) = match train_model(data, params) {
+            Some(t) => t,
+            None => {
+                return TradingSignal {
+                    signal_type: SignalType::Hold,
+                    confidence: None,
+                    metadata,
+                }
+            }
+        };
+        // 1봉 보유 규칙: 이미 보유 중이면 다음 봉에 청산.
+        if position.position == 1 {
+            return TradingSignal {
+                signal_type: SignalType::Sell,
+                confidence: None,
+                metadata,
+            };
         }
-        let full = self.run_simulation(data, params);
-        let signal_type = if position.position == 0 {
-            if full.last_position == 1 { SignalType::Buy } else { SignalType::Hold }
-        } else if full.last_position == 0 {
-            SignalType::Sell
+        // 가장 최근 마감봉(i = len-1)의 피처로 다음 봉 진입 확률 P 계산.
+        let i = data.len() - 1;
+        let p = model.predict(&std.apply(&extract_features(data, i)));
+        metadata.insert("prob".to_string(), p);
+        let signal_type = if p > params.v7_prob_threshold {
+            SignalType::Buy
         } else {
             SignalType::Hold
         };
-        TradingSignal { signal_type, confidence: None, metadata: meta }
+        TradingSignal {
+            signal_type,
+            confidence: Some(p),
+            metadata,
+        }
     }
 
     fn parameter_ranges(&self) -> Vec<ParameterRange> {
