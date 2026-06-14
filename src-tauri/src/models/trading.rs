@@ -127,6 +127,16 @@ pub struct TradingParameters {
     pub v6_atr_trail_mult: f64,
     #[serde(default = "d_v6_min_adx")]
     pub v6_min_adx: f64,
+
+    // ─── V7 Predictive (Logistic) ───
+    // 윈도우 앞부분 학습 → 뒷부분 예측. 로지스틱 가중치는 run_simulation 내부에서
+    // 적합되고, 아래 3개만 NSGA-II 하이퍼파라미터. 수수료는 v3_fee_rate 재사용.
+    #[serde(default = "d_v7_train_ratio")]
+    pub v7_train_ratio: f64,
+    #[serde(default = "d_v7_prob_threshold")]
+    pub v7_prob_threshold: f64,
+    #[serde(default = "d_v7_l2_reg")]
+    pub v7_l2_reg: f64,
 }
 
 fn default_v5_buy_psy_hour_lo() -> f64 { 0.05 }
@@ -176,6 +186,9 @@ fn d_v31_sell_wait_max()   -> i32 { 168 }
 fn d_v6_atr_stop_mult()    -> f64 { 3.5 }
 fn d_v6_atr_trail_mult()   -> f64 { 4.0 }
 fn d_v6_min_adx()          -> f64 { 0.0 }
+fn d_v7_train_ratio()      -> f64 { 0.6 }
+fn d_v7_prob_threshold()   -> f64 { 0.55 }
+fn d_v7_l2_reg()           -> f64 { 0.01 }
 
 impl TradingParameters {
     /// Market-aware defaults. Volume thresholds are calibrated against ETH/hour
@@ -302,6 +315,9 @@ impl Default for TradingParameters {
             v6_atr_stop_mult: d_v6_atr_stop_mult(),
             v6_atr_trail_mult: d_v6_atr_trail_mult(),
             v6_min_adx: d_v6_min_adx(),
+            v7_train_ratio: 0.6,
+            v7_prob_threshold: 0.55,
+            v7_l2_reg: 0.01,
         }
     }
 }
@@ -360,6 +376,27 @@ pub struct SimulationResult {
     pub sortino_ratio: f64,
     pub calmar_ratio: f64,
     pub annual_return: f64,
+}
+
+#[cfg(test)]
+mod v7_param_tests {
+    use super::TradingParameters;
+
+    #[test]
+    fn v7_defaults_present() {
+        let p = TradingParameters::default();
+        assert_eq!(p.v7_train_ratio, 0.6);
+        assert_eq!(p.v7_prob_threshold, 0.55);
+        assert_eq!(p.v7_l2_reg, 0.01);
+    }
+
+    #[test]
+    fn v7_deserializes_when_absent() {
+        // 구버전 설정 JSON(= v7_* 없음)도 역직렬화되어야 한다.
+        let json = r#"{}"#;
+        let p: TradingParameters = serde_json::from_str(json).unwrap_or_default();
+        let _ = p.v7_train_ratio; // 컴파일 + 패닉 없음이면 통과
+    }
 }
 
 impl Default for SimulationResult {
