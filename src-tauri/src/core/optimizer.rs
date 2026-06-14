@@ -158,6 +158,9 @@ pub fn get_parameter(params: &TradingParameters, name: &str) -> f64 {
         "v6_atr_stop_mult" => params.v6_atr_stop_mult,
         "v6_atr_trail_mult" => params.v6_atr_trail_mult,
         "v6_min_adx" => params.v6_min_adx,
+        "v7_train_ratio" => params.v7_train_ratio,
+        "v7_prob_threshold" => params.v7_prob_threshold,
+        "v7_l2_reg" => params.v7_l2_reg,
         _ => 0.0,
     }
 }
@@ -263,6 +266,9 @@ pub fn set_parameter(params: &mut TradingParameters, name: &str, value: f64) {
         "v6_atr_stop_mult" => params.v6_atr_stop_mult = value,
         "v6_atr_trail_mult" => params.v6_atr_trail_mult = value,
         "v6_min_adx" => params.v6_min_adx = value,
+        "v7_train_ratio" => params.v7_train_ratio = value,
+        "v7_prob_threshold" => params.v7_prob_threshold = value,
+        "v7_l2_reg" => params.v7_l2_reg = value,
         _ => {}
     }
 }
@@ -859,5 +865,18 @@ mod tests {
 
         set_parameter(&mut params, "v6_atr_stop_mult", 2.75);
         assert!((get_parameter(&params, "v6_atr_stop_mult") - 2.75).abs() < 1e-10);
+    }
+
+    #[test]
+    fn v7_params_roundtrip() {
+        let mut p = TradingParameters::default();
+        for (name, v) in [
+            ("v7_train_ratio", 0.7),
+            ("v7_prob_threshold", 0.62),
+            ("v7_l2_reg", 0.25),
+        ] {
+            set_parameter(&mut p, name, v);
+            assert_eq!(get_parameter(&p, name), v, "roundtrip failed for {name}");
+        }
     }
 }
