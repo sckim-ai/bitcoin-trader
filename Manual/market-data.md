@@ -66,6 +66,28 @@ Upbit는 진행 중인 봉(현재 시간)도 부분 OHLCV로 반환. 기존 `INS
 
 → `INSERT ... ON CONFLICT(market, timeframe, timestamp) DO UPDATE SET open/high/low/close/volume = excluded.*`로 변경. 닫힌 캔들은 값이 동일해서 사실상 no-op, in-progress 봉만 매 fetch마다 갱신.
 
+## 일봉 PSY(`day_psy`) 기준 — 마감된 일봉만 사용
+
+시간봉의 `psy_day`는 **그 봉 시작 시점에 이미 마감된 가장 최근 일봉**의 PSY(period 10)다
+(`indicators::day_psy_ref_date` = 봉의 UTC 날짜 − 1일).
+
+- Upbit 일봉은 **KST 09:00(= 00:00Z)** 에 시작·마감한다. 예: 09-28 일봉 = 09-28 09:00 ~ 09-29 09:00 KST.
+- 따라서 KST 00:00~08:59 봉은 **전전날** 일봉을, 09:00 이후 봉은 전날 일봉을 참조한다.
+- `refresh_day_psy`는 DB상 **마지막 일봉을 참조하지 않는다**(형성 중이거나 앱 종료로 갱신이 멈춘 값일 수 있음). 다음 일봉이 저장돼 마감이 확인된 뒤 채운다. `day_psy`는 write-once라 미확정 값이 한 번 기록되면 영구히 남기 때문.
+
+**2026-09-29 이전 동작(버그)**: "KST 전날 일봉"을 참조해 KST 00~09시 봉 9개가 **형성 중인 일봉**을 봤다.
+- 백테스트: 그날 09시에 마감된 일봉 = 최대 9시간 **미래 정보** → 성과 과대평가.
+- 라이브: 봉이 저장된 순간의 미완성 일봉 값이 기록돼 하루 안에서 값이 제각각이었고, 새 봉이 들어올 때마다 그날 전체 봉의 값이 바뀌어 **과거 매수 신호가 생겼다 사라지는 리페인트** 발생. 실제 사례: Short_200%(paper)에서 05시 "매수 체결" → 08시 "매도 체결" 알림이 왔지만 해당 거래는 기록에 남지 않음.
+- 마이그레이션 `019_day_psy_closed_candle.sql`이 기존 hour 봉 `day_psy`를 1회 초기화하고, 첫 sync에서 새 기준으로 재계산된다. **이 변경 이전에 만든 프리셋/최적화 결과는 미래 정보가 포함된 수치**이므로 재검증이 필요하다.
+
+**확인 쿼리**: 날짜(UTC)별로 `day_psy` 값이 1개여야 정상.
+```sql
+SELECT date(timestamp), COUNT(DISTINCT day_psy) FROM market_data
+WHERE market='ETH' AND timeframe='hour' GROUP BY 1 HAVING COUNT(DISTINCT day_psy) > 1;
+```
+
+참고: 일봉 PSY가 우연히 정확히 0.0이면 warmup과 같은 규칙으로 NULL(→ 그날 psy_day 조건 불충족)이 된다(예: ETH 2026-08-19).
+
 ## 트러블슈팅
 
 ### 특정 마켓의 데이터가 부분만 있을 때
