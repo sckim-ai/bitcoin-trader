@@ -1,7 +1,8 @@
 // `cargo test`의 lib 단위 테스트 실행 파일에도 Windows 앱 manifest 리소스를 링크한다
 // (없으면 STATUS_ENTRYPOINT_NOT_FOUND로 즉시 종료). 자세한 배경은 build.rs 참고.
 #[cfg(all(test, windows, feature = "tauri-app"))]
-#[link(name = "resource", kind = "static", modifiers = "+whole-archive")]
+#[cfg_attr(target_env = "msvc", link(name = "resource", kind = "static"))]
+#[cfg_attr(not(target_env = "msvc"), link(name = "resource", kind = "static", modifiers = "+whole-archive"))]
 extern "C" {}
 
 pub mod models;
