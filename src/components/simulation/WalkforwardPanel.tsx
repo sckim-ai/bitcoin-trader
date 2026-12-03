@@ -5,6 +5,7 @@ import { useSimulationStore } from "../../stores/simulationStore";
 import { Card, CardContent, CardHeader } from "../ui/Card";
 import { Button } from "../ui/Button";
 import { Select } from "../ui/Select";
+import { NumberInput } from "../ui/NumberInput";
 
 function Chip({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
@@ -105,6 +106,19 @@ export default function WalkforwardPanel() {
             options={[{ value: 0.0005, label: "0.1%" }, { value: 0.0015, label: "0.2%" }]} />
           <Group label="숏 (V15-ML만 해당)" value={opts.allowShort ?? 0} onChange={(v) => set("allowShort", v)}
             options={[{ value: 0, label: "미포함" }, { value: 1, label: "포함" }]} />
+          {opts.allowShort === 1 && (
+            <div className="w-60">
+              <NumberInput
+                label="숏 규모 (0.1 ~ 0.837)"
+                value={opts.shortSize ?? 0.5}
+                onValueChange={(v) => set("shortSize", v)}
+                min={0.1}
+                max={0.837}
+                step={0.05}
+                title="자금 대비 빌려서 파는 비율. 구간마다 모든 해를 이 값으로 평가하고, 고른 해도 이 규모로 운용 구간을 계산합니다. 0.837은 거래소 최대 LTV 85% 기준의 상한이고, 넘는 값은 0.837로 계산합니다. 0.594를 넘으면 진입 LTV가 60%보다 높아져 자체 청산 · 강제청산에 가까워집니다."
+              />
+            </div>
+          )}
           <Group label="인구 · 세대" value={opts.popGen.join("·")} onChange={(v) => set("popGen", v === "200·150" ? [200, 150] : [100, 100])}
             options={[{ value: "100·100", label: "100·100" }, { value: "200·150", label: "200·150" }]} />
           <div className="w-60">

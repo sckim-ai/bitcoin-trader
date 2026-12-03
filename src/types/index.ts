@@ -382,6 +382,8 @@ export interface WalkforwardOptimizerConfig {
   slippage?: number;
   /** 숏(코인빌리기 공매도)을 탐색에 포함. V15-ML에만 영향. */
   allow_short?: boolean;
+  /** 숏을 포함할 때 평가에 쓰는 숏 규모(자금 대비, 0.1 ~ 0.837). 없으면 0.5. */
+  short_size?: number;
 }
 
 /** 날짜는 "YYYY-MM-DD". */

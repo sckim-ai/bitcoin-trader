@@ -33,6 +33,8 @@ export interface WalkforwardOpts {
   popGen: [number, number];
   /** 숏 포함(1) / 미포함(0) — V15-ML에만 영향 */
   allowShort: 0 | 1;
+  /** 숏을 포함할 때 평가에 쓰는 숏 규모(자금 대비, 0.1 ~ 0.837). 탐색하지 않고 이 값으로 고정 */
+  shortSize: number;
 }
 
 const BASE_OBJECTIVES = ["total_return", "max_drawdown", "monthly_median"];
@@ -74,6 +76,7 @@ export function buildConfig(o: WalkforwardOpts, market: string): WalkforwardConf
       patience: 30,
       slippage: o.slippage,
       allow_short: o.allowShort === 1,
+      short_size: o.shortSize ?? DEFAULT_OPTS.shortSize,
     },
     min_trades_per_year: 1,
     select: o.select,
@@ -93,6 +96,7 @@ const DEFAULT_OPTS: WalkforwardOpts = {
   slippage: 0.0005,
   popGen: [100, 100],
   allowShort: 0,
+  shortSize: 0.5,
 };
 
 interface WalkforwardState {
