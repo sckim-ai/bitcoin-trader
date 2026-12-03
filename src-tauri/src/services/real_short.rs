@@ -40,17 +40,40 @@ const TRADE_FEE_RATE: f64 = 0.0005;
 pub const SHORT_FAILED_SIGNAL: &str = "short (실패)";
 pub const FOREIGN_LOAN_SIGNAL: &str = "loan (외부)";
 
+/// 거래소 한도에 두는 여유. Upbit는 빌리는 수량을 요청 시점의 현재가로 환산해 한도와 비교한다
+/// (2026-12-03 신청 테스트 실측: 현재가 환산 30,000,300원 통과, 30,009,000원 거절, 한도 30,000,000원).
+/// 수량은 매수호가로 계산하므로 호가 차이(1틱 ≈ 0.05%)와 계산 ~ 요청 사이의 가격 변동만큼 남긴다.
+const LIMIT_MARGIN: f64 = 0.995;
+
 /// (빌릴 금액, 담보) — 둘 다 KRW. 최소 금액에 못 미치면 `None`.
 ///
-/// 빌릴 금액 = 잔고 × 숏 규모, 세션 상한이 있으면 그 이하. 담보가 잔고를 넘지 않도록 잔고 × 0.6도 넘지 않는다.
+/// 빌릴 금액 = 잔고 × 숏 규모. 세션 상한 · 거래소 한도(`limit_krw`)를 넘으면 그 값까지만 빌린다.
+/// 담보가 잔고를 넘지 않도록 잔고 × 0.6도 넘지 않는다.
 /// 잔고는 **빌리기 전** 값이어야 한다(빌리면 담보만큼 KRW 잔고가 줄어 보인다).
-pub fn short_sizing(krw_balance: f64, size: f64, cap: Option<f64>) -> Option<(f64, f64)> {
+pub fn short_sizing(krw_balance: f64, size: f64, cap: Option<f64>, limit_krw: Option<f64>) -> Option<(f64, f64)> {
     let borrow = (krw_balance * size)
         .min(cap.unwrap_or(f64::INFINITY))
         .min(krw_balance * ENTRY_LTV * 0.99)
+        .min(limit_krw.unwrap_or(f64::INFINITY) * LIMIT_MARGIN)
         .floor();
     let collateral = (borrow / ENTRY_LTV).ceil();
     (borrow >= MIN_BORROW_KRW && collateral >= MIN_COLLATERAL_KRW).then_some((borrow, collateral))
+}
+
+/// 지금 더 빌릴 수 있는 금액(KRW): 계정의 남은 대여 한도와 그 코인의 대여 가능 수량(× `price`) 중 작은 쪽.
+/// `chance`는 `/v1/lendings/chance` 응답. 읽지 못한 항목은 한도로 치지 않고, 둘 다 못 읽으면 `None`.
+pub fn borrow_limit_krw(chance: &serde_json::Value, currency: &str, price: f64) -> Option<f64> {
+    let num = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<f64>().ok());
+    let account = num(&chance["account_limits"]["remaining_lending_fiat"]);
+    let pool = chance["lending_assets"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["currency"] == currency))
+        .and_then(|x| num(&x["available_budget_amount"]))
+        .map(|amount| amount * price);
+    match (account, pool) {
+        (Some(a), Some(p)) => Some(a.min(p)),
+        (a, p) => a.or(p),
+    }
 }
 
 /// 숏 한 건의 최대 보유 일수: 전략 설정(`v15_short_max_days`, 0 = 제한 없음)과 무관하게 28일을 넘기지 않는다.
@@ -237,17 +260,32 @@ impl ShortCycle<'_> {
         }
         let fail = |why: String| format!("숏 진입 신호 — 미실행\n세션 {} ({})\n{why}", s.label, s.market);
 
-        let Some((borrow_krw, collateral)) = short_sizing(self.krw_balance, self.short_size, s.max_short_krw) else {
-            self.alert(&fail(format!(
-                "금액 부족: KRW 잔고 {:.0}원 (최소 대여 {:.0}원, 담보 {:.0}원 필요)",
-                self.krw_balance, MIN_BORROW_KRW, MIN_COLLATERAL_KRW,
-            ))).await;
-            return Ok(idle(SHORT_FAILED_SIGNAL));
-        };
         let (bid, _) = self.upbit.get_orderbook(&s.market).await
             .map_err(|e| -> BoxErr { e.to_string().into() })?
             .top_of_book()
             .ok_or_else(|| -> BoxErr { "빈 호가".into() })?;
+        // 거래소 한도(계정 남은 한도, 코인 대여 가능 수량). 설정 금액이 이를 넘으면 한도까지만 빌린다.
+        // 조회가 실패하면 한도 없이 계산하고, 초과 여부는 아래 신청 테스트가 거른다.
+        let limit = match self.upbit.lending_chance().await {
+            Ok(chance) => borrow_limit_krw(&chance, currency, bid),
+            Err(e) => {
+                crate::live_log!("[real short] session={} 한도 조회 실패 (한도 없이 계산): {e}", s.id);
+                None
+            }
+        };
+        let Some((borrow_krw, collateral)) = short_sizing(self.krw_balance, self.short_size, s.max_short_krw, limit) else {
+            self.alert(&fail(format!(
+                "금액 부족: KRW 잔고 {:.0}원, 거래소 남은 한도 {} (최소 대여 {:.0}원, 담보 {:.0}원 필요)",
+                self.krw_balance, limit.map_or("조회 실패".into(), |l| format!("{l:.0}원")), MIN_BORROW_KRW, MIN_COLLATERAL_KRW,
+            ))).await;
+            return Ok(idle(SHORT_FAILED_SIGNAL));
+        };
+        if let Some((unlimited, _)) = short_sizing(self.krw_balance, self.short_size, s.max_short_krw, None).filter(|u| u.0 > borrow_krw) {
+            crate::live_log!(
+                "[real short] session={} 거래소 한도 적용: 설정 {:.0}원 → {:.0}원 (남은 한도 {:.0}원)",
+                s.id, unlimited, borrow_krw, limit.unwrap_or(0.0),
+            );
+        }
         let amount = borrow_krw / bid;
 
         if self.upbit.lending_request_by_identifier(&id).await?.is_some() {
@@ -500,17 +538,53 @@ mod tests {
     #[test]
     fn sizing_follows_balance_size_and_cap() {
         // 상한 3만 원: 수동 왕복과 같은 금액(대여 3만 / 담보 5만)
-        assert_eq!(short_sizing(45_000_000.0, 0.5, Some(30_000.0)), Some((30_000.0, 50_000.0)));
+        assert_eq!(short_sizing(45_000_000.0, 0.5, Some(30_000.0), None), Some((30_000.0, 50_000.0)));
         // 상한 없음: 잔고의 절반을 빌리고 담보는 그 1/0.6
-        assert_eq!(short_sizing(1_200_000.0, 0.5, None), Some((600_000.0, 1_000_000.0)));
+        assert_eq!(short_sizing(1_200_000.0, 0.5, None, None), Some((600_000.0, 1_000_000.0)));
         // 규모가 커도 담보가 잔고를 넘지 않는다 (빌릴 금액 ≤ 잔고 × 0.6 × 0.99)
-        let (borrow, collateral) = short_sizing(1_000_000.0, 1.0, None).unwrap();
+        let (borrow, collateral) = short_sizing(1_000_000.0, 1.0, None, None).unwrap();
         assert_eq!(borrow, 594_000.0);
         assert!(collateral <= 1_000_000.0);
         // 최소 금액 미만이면 진입하지 않는다
-        assert_eq!(short_sizing(15_000.0, 0.5, None), None);
-        assert_eq!(short_sizing(45_000_000.0, 0.5, Some(9_000.0)), None);
-        assert_eq!(short_sizing(0.0, 0.5, None), None);
+        assert_eq!(short_sizing(15_000.0, 0.5, None, None), None);
+        assert_eq!(short_sizing(45_000_000.0, 0.5, Some(9_000.0), None), None);
+        assert_eq!(short_sizing(0.0, 0.5, None, None), None);
+    }
+
+    #[test]
+    fn sizing_is_clamped_to_exchange_limit() {
+        // 설정 금액(잔고 1억 × 0.5 = 5,000만)이 거래소 한도 3,000만을 넘으면 한도 × 0.995까지 빌린다
+        assert_eq!(short_sizing(100_000_000.0, 0.5, None, Some(30_000_000.0)), Some((29_850_000.0, 49_750_000.0)));
+        // 한도가 설정 금액보다 크면 영향 없음
+        assert_eq!(short_sizing(1_200_000.0, 0.5, None, Some(30_000_000.0)), Some((600_000.0, 1_000_000.0)));
+        // 세션 상한과 한도 중 작은 쪽
+        assert_eq!(short_sizing(100_000_000.0, 0.5, Some(30_000.0), Some(30_000_000.0)), Some((30_000.0, 50_000.0)));
+        // 남은 한도가 최소 대여 금액에 못 미치면 진입하지 않는다
+        assert_eq!(short_sizing(100_000_000.0, 0.5, None, Some(10_000.0)), None);
+        assert_eq!(short_sizing(100_000_000.0, 0.5, None, Some(0.0)), None);
+    }
+
+    #[test]
+    fn borrow_limit_is_read_from_chance_response() {
+        // 2026-12-03 기본 계정의 실제 응답에서 해당 필드만 남긴 것
+        let chance = serde_json::json!({
+            "lending_assets": [
+                {"currency": "BTC", "available_budget_amount": "1.5"},
+                {"currency": "ETH", "available_budget_amount": "169.93981545", "borrow_enabled": true},
+            ],
+            "account_limits": {
+                "max_lending_fiat": "30000000.00000000000000000000",
+                "remaining_lending_fiat": "30000000.00000000000000000000",
+                "ongoing_lending_count": 0,
+            },
+        });
+        // 계정 한도 3,000만 < ETH 대여 가능 169.9개 × 208만
+        assert_eq!(borrow_limit_krw(&chance, "ETH", 2_083_000.0), Some(30_000_000.0));
+        // 코인 대여 가능 수량이 더 작으면 그쪽: BTC 1.5개 × 1,000만 = 1,500만
+        assert_eq!(borrow_limit_krw(&chance, "BTC", 10_000_000.0), Some(15_000_000.0));
+        // 목록에 없는 코인은 계정 한도만, 응답이 비면 None
+        assert_eq!(borrow_limit_krw(&chance, "XRP", 1_000.0), Some(30_000_000.0));
+        assert_eq!(borrow_limit_krw(&serde_json::json!({}), "ETH", 2_083_000.0), None);
     }
 
     #[test]
