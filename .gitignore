@@ -32,3 +32,9 @@ src-tauri/target/
 
 # OS
 Thumbs.db
+
+# Agent work dirs / temp
+.agentlink/
+.claude/worktrees/
+__pycache__/
+.tmp_*
