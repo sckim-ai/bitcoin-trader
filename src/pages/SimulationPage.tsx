@@ -543,7 +543,9 @@ export default function SimulationPage() {
                           </td>
                           <td className="text-right py-2.5 px-3 font-data text-zinc-400">{t.hold_bars}</td>
                           <td className="py-2.5 px-3 text-sky-400 text-xs">{t.buy_signal || "—"}</td>
-                          <td className="py-2.5 px-3 text-amber-400 text-xs">{t.sell_signal || "—"}</td>
+                          <td className="py-2.5 px-3 text-amber-400 text-xs">
+                            {t.sell_signal === "liquidation" ? "강제청산" : t.sell_signal === "ltv_cover" ? "LTV 청산" : t.sell_signal || "—"}
+                          </td>
                         </tr>
                       ))}
                       {openLeg && (

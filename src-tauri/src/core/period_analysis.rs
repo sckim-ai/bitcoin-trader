@@ -21,28 +21,40 @@ pub fn bar_equity(data: &[MarketData], pos: &[i8], fee: f64, st: ShortTerms) -> 
     let close = |i: usize| data[i].candle.close;
     let days = |a: usize, b: usize| (data[b].candle.timestamp - data[a].candle.timestamp).num_seconds() as f64 / 86400.0;
     // 숏 보유 중 자산 배수(진입 시점 = 1): 빌린 수량 고정이라 진입가 기준 선형, 이용수수료는 일수 비례
-    let rel = |entry: f64, at: usize, i: usize| (1.0 + st.size * (1.0 - close(i) / entry) - st.size * st.fee_day * days(at, i)).max(1e-9);
+    let rel = |entry: f64, at: usize, i: usize, px: f64| (1.0 + st.size * (1.0 - px / entry) - st.size * st.fee_day * days(at, i)).max(1e-9);
     let size = |p: i8| if p < 0 { st.size } else { p as f64 };
     let mut eq = Vec::with_capacity(data.len());
     let mut e = 1.0_f64;
     let (mut entry, mut at) = (0.0_f64, 0usize);
+    // 직전 봉의 실제 포지션, LTV로 청산된 숏 구간 여부 (`result_from_signed`와 같은 규칙)
+    let (mut prev, mut stopped) = (0i8, false);
     for i in 0..data.len() {
+        if pos[i] >= 0 {
+            stopped = false;
+        }
+        let stop = if i > 0 && prev < 0 { st.stop(entry, &data[i].candle) } else { None };
+        if stop.is_some() && pos[i] < 0 {
+            stopped = true;
+        }
+        let cur = if stopped { 0 } else { pos[i] };
         if i > 0 {
-            let mut r = if pos[i - 1] < 0 {
-                rel(entry, at, i) / rel(entry, at, i - 1) - 1.0
+            let mut r = if prev < 0 {
+                let (px, stop_fee) = stop.map_or((close(i), 0.0), |s| (s.price, s.fee));
+                (rel(entry, at, i, px) - st.size * stop_fee).max(1e-9) / rel(entry, at, i - 1, close(i - 1)) - 1.0
             } else {
-                pos[i - 1] as f64 * (close(i) / close(i - 1) - 1.0)
+                prev as f64 * (close(i) / close(i - 1) - 1.0)
             };
-            if pos[i - 1] != pos[i] {
-                r -= fee * (size(pos[i - 1]) + size(pos[i]));
+            if prev != cur {
+                r -= fee * (size(prev) + size(cur));
             }
             e *= 1.0 + r;
         }
-        if pos[i] < 0 && (i == 0 || pos[i - 1] >= 0) {
+        if cur < 0 && (i == 0 || prev >= 0) {
             entry = close(i);
             at = i;
         }
         eq.push(e);
+        prev = cur;
     }
     eq
 }

@@ -81,7 +81,8 @@ impl Strategy for MlSignalStrategy {
             ParameterRange { name: "v15_short".into(), min: 0.0, max: 1.0, step: 1.0 },
             ParameterRange { name: "v15_short_in".into(), min: 0.2, max: 1.0, step: 0.2 },
             ParameterRange { name: "v15_short_out".into(), min: 0.2, max: 1.0, step: 0.2 },
-            ParameterRange { name: "v15_short_size".into(), min: 0.1, max: 0.8, step: 0.1 },
+            // 0.837(`MAX_SHORT_SIZE`)을 넘는 값은 0.837로 계산한다
+            ParameterRange { name: "v15_short_size".into(), min: 0.1, max: 0.85, step: 0.05 },
             ParameterRange { name: "v15_borrow_fee_day".into(), min: 0.0, max: 0.002, step: 0.0001 },
             ParameterRange { name: "v15_short_max_days".into(), min: 0.0, max: 29.0, step: 1.0 },
             ParameterRange { name: "v3_fee_rate".into(), min: 0.0001, max: 0.002, step: 0.0001 },
@@ -200,6 +201,131 @@ mod tests {
         assert_eq!(r.signal_log.iter().map(|e| e.signal_type.as_str()).collect::<Vec<_>>(), vec!["short", "short hold", "cover", "ready"]);
         // 거래 기록의 규모 반영 배수가 봉별 회계와 맞는다
         assert!((t.growth(0.001) - 1.0 - want).abs() < 2e-4);
+    }
+
+    /// 40봉 대기(가격 100) 뒤 봉 40에 숏 진입(종가 100). `after`는 봉 41부터의 (종가, 고가, 숏 신호).
+    fn short_then(after: &[(f64, f64, f64)]) -> Vec<MarketData> {
+        let mut sig = vec![(0.0, 0.0); 40];
+        sig.push((0.0, 1.0));
+        sig.extend(after.iter().map(|&(_, _, s)| (0.0, s)));
+        let mut data = market2(&sig, |_| 100.0);
+        for (k, &(close, high, _)) in after.iter().enumerate() {
+            let open = data[40 + k].candle.close;
+            let c = &mut data[41 + k].candle;
+            (c.open, c.high, c.low, c.close) = (open, high, open.min(close), close);
+        }
+        data
+    }
+
+    fn short_params(size: f64) -> TradingParameters {
+        TradingParameters {
+            v15_short: 1.0, v15_short_in: 1.0, v15_short_out: 0.8, v15_short_size: size,
+            v15_borrow_fee_day: 0.0005, v3_fee_rate: 0.001, ..Default::default()
+        }
+    }
+
+    /// 봉별 자산 곡선(기간 분석)의 끝값이 엔진 누적 수익과 같은지 — 두 회계가 같은 청산 규칙을 쓴다.
+    fn assert_equity_matches(data: &[MarketData], p: &TradingParameters, r: &SimulationResult) {
+        use crate::strategies::trend_band_v8::signed_positions_from_trades;
+        let pos = signed_positions_from_trades(data.len(), r);
+        let eq = crate::core::period_analysis::bar_equity(data, &pos, p.v3_fee_rate, ShortTerms::of(p));
+        assert!((eq.last().unwrap() - 1.0 - r.total_return / 100.0).abs() < 1e-9, "{} vs {}", eq.last().unwrap() - 1.0, r.total_return / 100.0);
+    }
+
+    #[test]
+    fn short_size_is_capped_at_the_exchange_maximum() {
+        use crate::strategies::trend_band_v8::{cover_ltv, entry_ltv, MAX_SHORT_SIZE};
+        // 최대 LTV 0.85 × 담보 비율 0.99 × 가격 여유 0.995
+        assert!((MAX_SHORT_SIZE - 0.8372925).abs() < 1e-12);
+        assert_eq!(ShortTerms::of(&short_params(1.0)).size, MAX_SHORT_SIZE);
+        assert_eq!(ShortTerms::of(&short_params(0.5)).size, 0.5);
+        // 규모 0.594 이하는 진입 LTV 0.60 · 자체 청산 0.80 (기존 동작)
+        assert_eq!((entry_ltv(0.5), cover_ltv(entry_ltv(0.5))), (0.60, 0.80));
+        assert!((entry_ltv(0.594) - 0.60).abs() < 1e-12);
+        // 최대 규모: 진입 0.84575, 자체 청산 0.89575
+        assert!((entry_ltv(MAX_SHORT_SIZE) - 0.84575).abs() < 1e-12);
+        assert!((cover_ltv(entry_ltv(MAX_SHORT_SIZE)) - 0.89575).abs() < 1e-12);
+    }
+
+    #[test]
+    fn short_is_liquidated_when_the_bar_high_reaches_ltv_95() {
+        // 규모 1.0 → 0.8372925로 계산. 진입 100, LTV 0.84575 → 강제청산가 100 × 0.95 ÷ 0.84575 = 112.33
+        let liq = 100.0 * 0.95 / (0.85 * 0.995);
+        // 봉 41: 종가 103(유지) → 봉 42: 고가 113으로 청산가를 지남(종가는 104) → 이후 신호가 켜져 있어도 미보유
+        let data = short_then(&[(103.0, 104.0, 1.0), (104.0, 113.0, 1.0), (104.0, 104.0, 1.0), (90.0, 104.0, 1.0)]);
+        let p = short_params(1.0);
+        let r = MlSignalStrategy.run_simulation(&data, &p);
+        assert_eq!(r.total_trades, 1);
+        let t = &r.trades[0];
+        assert_eq!((t.sell_signal.as_str(), t.buy_index, t.sell_index), ("liquidation", 40, 42));
+        assert!((t.sell_price - liq).abs() < 1e-9, "{} vs {liq}", t.sell_price);
+        // 손익 = 가격 손실 − 이용수수료(2시간) − 강제청산 수수료 1%
+        let want = -(liq / 100.0 - 1.0) - 0.0005 * 2.0 / 24.0 - 0.01;
+        assert!((t.pnl_pct - want).abs() < 1e-12, "{} vs {want}", t.pnl_pct);
+        // 청산 뒤 가격이 90으로 내려도 이익이 없다 (이미 미보유)
+        assert_eq!((r.last_position, r.last_signal_type.as_str()), (0, "idle"));
+        let s = 0.85 * 0.99 * 0.995;
+        let approx = (1.0 - 0.001 * s) * (1.0 + s * want) - 0.001 * s - 1.0;
+        assert!((r.total_return / 100.0 - approx).abs() < 1e-4, "{} vs {approx}", r.total_return / 100.0);
+        assert_equity_matches(&data, &p, &r);
+    }
+
+    #[test]
+    fn gap_above_the_liquidation_price_is_filled_at_the_open() {
+        // 봉 41 종가 105(자체 청산 105.91 미만) → 봉 42 시가가 105에서 시작하지만 고가 120: 청산가 112.33에 체결.
+        // 봉 41 종가가 이미 청산가 위(갭)면 시가에 체결된다: 봉 41을 고가 · 종가 115로 두면 자체 청산이 아니라 강제청산.
+        let data = short_then(&[(115.0, 115.0, 1.0), (115.0, 115.0, 1.0)]);
+        let r = MlSignalStrategy.run_simulation(&data, &short_params(1.0));
+        let t = &r.trades[0];
+        // 봉 41의 시가는 100(직전 종가)이라 청산가 112.33에 체결
+        assert_eq!(t.sell_signal, "liquidation");
+        assert!((t.sell_price - 100.0 * 0.95 / (0.85 * 0.995)).abs() < 1e-9);
+        // 시가부터 청산가 위인 봉: 시가에 체결
+        let mut gap = short_then(&[(103.0, 103.0, 1.0), (120.0, 121.0, 1.0)]);
+        gap[42].candle.open = 118.0;
+        let r = MlSignalStrategy.run_simulation(&gap, &short_params(1.0));
+        assert_eq!((r.trades[0].sell_signal.as_str(), r.trades[0].sell_price), ("liquidation", 118.0));
+    }
+
+    #[test]
+    fn short_is_covered_when_the_close_reaches_the_cover_ltv() {
+        // 최대 규모: 자체 청산 LTV 0.89575 → 100 × 0.89575 ÷ 0.84575 = 105.91. 종가 106에서 청산(고가는 청산가 112.33 미만).
+        let data = short_then(&[(105.0, 105.5, 1.0), (106.0, 106.5, 1.0), (106.0, 106.0, 1.0)]);
+        let p = short_params(1.0);
+        let r = MlSignalStrategy.run_simulation(&data, &p);
+        assert_eq!(r.total_trades, 1);
+        let t = &r.trades[0];
+        assert_eq!((t.sell_signal.as_str(), t.sell_index, t.sell_price), ("ltv_cover", 42, 106.0));
+        assert!((t.pnl_pct - (-0.06 - 0.0005 * 2.0 / 24.0)).abs() < 1e-12);
+        assert_eq!(r.last_position, 0);
+        assert_equity_matches(&data, &p, &r);
+    }
+
+    #[test]
+    fn half_size_short_is_not_stopped_by_a_30_percent_rise() {
+        // 규모 0.5: 진입 LTV 0.60 → 자체 청산은 +33.3%, 강제청산은 +58.3%. +30%에서는 유지, +34%에서 자체 청산.
+        let p = short_params(0.5);
+        let held = short_then(&[(130.0, 132.0, 1.0), (130.0, 130.0, 1.0)]);
+        let r = MlSignalStrategy.run_simulation(&held, &p);
+        assert_eq!((r.total_trades, r.last_position), (0, -1));
+        let covered = short_then(&[(130.0, 132.0, 1.0), (134.0, 134.0, 1.0), (134.0, 134.0, 1.0)]);
+        let r = MlSignalStrategy.run_simulation(&covered, &p);
+        assert_eq!((r.trades[0].sell_signal.as_str(), r.trades[0].sell_price, r.last_position), ("ltv_cover", 134.0, 0));
+        assert_equity_matches(&covered, &p, &r);
+    }
+
+    #[test]
+    fn stopped_short_waits_for_a_new_entry_signal() {
+        // 자체 청산(봉 42) 뒤 숏 신호가 켜진 동안은 쉬고, 신호가 꺼졌다 다시 켜지면(봉 46) 새로 들어간다.
+        let data = short_then(&[
+            (105.0, 105.0, 1.0), (106.0, 106.0, 1.0), (106.0, 106.0, 1.0),
+            (106.0, 106.0, 0.0), (106.0, 106.0, 0.0), (106.0, 106.0, 1.0), (106.0, 106.0, 1.0),
+        ]);
+        let p = short_params(1.0);
+        let r = MlSignalStrategy.run_simulation(&data, &p);
+        assert_eq!(r.total_trades, 1);
+        assert_eq!((r.last_position, r.last_buy_price, r.last_hold_bars), (-1, 106.0, 1));
+        assert_equity_matches(&data, &p, &r);
     }
 
     #[test]

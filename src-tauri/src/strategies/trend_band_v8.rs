@@ -171,11 +171,66 @@ pub struct ShortTerms {
     pub fee_day: f64,
 }
 
+// ─── 코인빌리기 조건 — 시뮬레이션 · 페이퍼 · 실거래(`services::real_short`)가 같은 값을 쓴다 ───
+/// 기본 진입 LTV: 담보 = 빌리는 금액 ÷ 0.6.
+pub const ENTRY_LTV: f64 = 0.60;
+/// 거래소가 허용하는 최대 진입 LTV.
+pub const MAX_LTV: f64 = 0.85;
+/// 거래소 강제청산 LTV와 그 수수료.
+pub const LIQUIDATION_LTV: f64 = 0.95;
+pub const LIQUIDATION_FEE: f64 = 0.01;
+/// KRW 잔고 중 담보로 넣는 최대 비율.
+pub const COLLATERAL_SHARE: f64 = 0.99;
+/// 거래소 한도(대여 한도 · 최대 LTV)에 두는 여유. 거래소는 빌리는 수량을 요청 시점의 현재가로 환산해
+/// 한도와 비교한다(2026-12-03 신청 테스트 실측: 현재가 환산 30,000,300원 통과, 30,009,000원 거절, 한도 3,000만 원).
+/// 수량은 매수호가로 계산하므로 호가 차이(1틱 ≈ 0.05%)와 계산 ~ 요청 사이의 가격 변동만큼 남긴다.
+pub const LIMIT_MARGIN: f64 = 0.995;
+/// 숏 규모(KRW 잔고 대비 빌리는 금액)의 상한: 잔고의 99%를 담보로 넣고 최대 LTV까지 빌린 값.
+pub const MAX_SHORT_SIZE: f64 = MAX_LTV * COLLATERAL_SHARE * LIMIT_MARGIN;
+
+/// 그 규모로 진입할 때의 LTV. 규모가 작으면 0.60으로 담보를 잡고, 담보가 잔고의 99%를 넘게 되는
+/// 규모부터는 담보를 그 한도로 두므로 LTV가 규모를 따라 오른다.
+pub fn entry_ltv(size: f64) -> f64 {
+    (size / COLLATERAL_SHARE).max(ENTRY_LTV)
+}
+
+/// 자체 청산 LTV: 거래소 강제청산을 기다리지 않고 스스로 되사서 갚는 선. 0.80 이상, 진입 LTV보다 0.05 이상 높게.
+pub fn cover_ltv(entry_ltv: f64) -> f64 {
+    (entry_ltv + 0.05).max(0.80)
+}
+
+/// 숏 보유 중 LTV 때문에 끝난 청산. `fee`는 매매 수수료와 별도로 빌린 금액에 붙는 비율.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShortStop {
+    pub price: f64,
+    pub fee: f64,
+    /// 거래 기록의 청산 사유: `liquidation`(거래소 강제청산) / `ltv_cover`(자체 청산)
+    pub label: &'static str,
+}
+
 impl ShortTerms {
     pub const NONE: Self = Self { size: 0.0, fee_day: 0.0 };
 
     pub fn of(p: &TradingParameters) -> Self {
-        Self { size: p.v15_short_size.max(0.0), fee_day: p.v15_borrow_fee_day.max(0.0) }
+        Self { size: p.v15_short_size.clamp(0.0, MAX_SHORT_SIZE), fee_day: p.v15_borrow_fee_day.max(0.0) }
+    }
+
+    /// 진입가 `entry`인 숏이 이 봉에서 LTV로 청산되는지. LTV = 진입 LTV × 가격 ÷ 진입가(이용수수료 누적분은 넣지 않는다).
+    ///   * 강제청산: 봉 고가가 LTV 0.95에 닿으면 그 가격(갭 상승이면 시가)에 청산, 수수료 1%
+    ///   * 자체 청산: 봉 종가의 LTV가 `cover_ltv` 이상이면 종가에 청산 — 실거래는 정각 사이클에서만 LTV를 본다
+    pub fn stop(&self, entry: f64, bar: &crate::models::market::Candle) -> Option<ShortStop> {
+        if self.size <= 0.0 || entry <= 0.0 {
+            return None;
+        }
+        let ltv = entry_ltv(self.size);
+        let liquidation = entry * LIQUIDATION_LTV / ltv;
+        if bar.high >= liquidation {
+            Some(ShortStop { price: liquidation.max(bar.open), fee: LIQUIDATION_FEE, label: "liquidation" })
+        } else if bar.close >= entry * cover_ltv(ltv) / ltv {
+            Some(ShortStop { price: bar.close, fee: 0.0, label: "ltv_cover" })
+        } else {
+            None
+        }
     }
 }
 
@@ -234,9 +289,10 @@ pub(crate) fn result_from_signed(
     }
     let close: Vec<f64> = data.iter().map(|d| d.candle.close).collect();
     let days = |a: usize, b: usize| (data[b].candle.timestamp - data[a].candle.timestamp).num_seconds() as f64 / 86400.0;
-    // 숏 보유 중 자산 배수(진입 시점 = 1)
-    let short_rel =
-        |entry: f64, entry_idx: usize, i: usize| (1.0 + st.size * (1.0 - close[i] / entry) - st.size * st.fee_day * days(entry_idx, i)).max(1e-9);
+    // 숏 보유 중 자산 배수(진입 시점 = 1). `px`는 봉 i 시점의 가격(보통 종가, LTV 청산 봉은 청산가)
+    let short_rel = |entry: f64, entry_idx: usize, i: usize, px: f64| {
+        (1.0 + st.size * (1.0 - px / entry) - st.size * st.fee_day * days(entry_idx, i)).max(1e-9)
+    };
     let notional = |p: i32| if p < 0 { st.size } else { p as f64 };
     let mut previous_position: i32 = pos[0] as i32;
     let (mut buy_price, mut buy_index, mut hold_bars, mut highest) = (close[0], 0usize, 0i32, close[0]);
@@ -247,15 +303,29 @@ pub(crate) fn result_from_signed(
     let (mut consecutive_losses, mut max_consecutive_losses) = (0usize, 0usize);
     let mut trade_returns: Vec<f64> = Vec::new();
 
+    // LTV로 청산된 숏 구간. 전략이 숏을 벗어날 때까지 미보유로 둔다 — 실거래도 청산 뒤에는 다음 숏 진입
+    // 신호(전략이 미보유 → 숏으로 바뀌는 봉)까지 다시 빌리지 않는다.
+    let mut stopped = false;
+
     for i in 1..close.len() {
         let c = close[i];
-        let position = pos[i] as i32;
+        if pos[i] >= 0 {
+            stopped = false;
+        }
+        let stop = if previous_position < 0 { st.stop(buy_price, &data[i].candle) } else { None };
+        if stop.is_some() && pos[i] < 0 {
+            stopped = true;
+        }
+        let position = if stopped { 0 } else { pos[i] as i32 };
+        // 숏을 끝내는 가격: LTV 청산이면 그 가격, 아니면 종가
+        let exit = stop.map_or(c, |s| s.price);
+        let stop_fee = stop.map_or(0.0, |s| s.fee);
 
         // 이 봉의 수익은 직전 포지션 기준 — 진입가를 바꾸기 전에 먼저 계산한다
         let bar = (c - close[i - 1]) / close[i - 1];
         market_returns.push(bar);
         let mut r = if previous_position < 0 {
-            short_rel(buy_price, buy_index, i) / short_rel(buy_price, buy_index, i - 1) - 1.0
+            (short_rel(buy_price, buy_index, i, exit) - st.size * stop_fee).max(1e-9) / short_rel(buy_price, buy_index, i - 1, close[i - 1]) - 1.0
         } else {
             previous_position as f64 * bar
         };
@@ -272,7 +342,7 @@ pub(crate) fn result_from_signed(
         if previous_position != 0 && previous_position != position {
             let short = previous_position < 0;
             let pnl = if short {
-                (buy_price - c) / buy_price - st.fee_day * days(buy_index, i)
+                (buy_price - exit) / buy_price - st.fee_day * days(buy_index, i) - stop_fee
             } else {
                 (c - buy_price) / buy_price
             };
@@ -290,11 +360,11 @@ pub(crate) fn result_from_signed(
                 buy_index,
                 sell_index: i,
                 buy_price,
-                sell_price: c,
+                sell_price: if short { exit } else { c },
                 pnl_pct: pnl,
                 hold_bars,
                 buy_signal: if short { "short".into() } else { buy_label.into() },
-                sell_signal: if short { "cover".into() } else { sell_label.into() },
+                sell_signal: if short { stop.map_or("cover", |s| s.label).into() } else { sell_label.into() },
                 buy_timestamp: data[buy_index].candle.timestamp.to_rfc3339(),
                 sell_timestamp: data[i].candle.timestamp.to_rfc3339(),
                 side: if short { "short".into() } else { "long".into() },

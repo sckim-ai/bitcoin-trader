@@ -326,7 +326,9 @@ export default function CandleChart({
       const trades = mergeSplitFills(tradesBySession[session.id] ?? []);
       for (const t of trades) {
         // 숏 진입(short)은 매도 주문, 숏 청산(cover)은 매수 주문이라 화살표 방향은 주문 방향을 따른다.
-        const sideTag = t.side === "short" ? " 숏" : t.side === "cover" ? " 숏청산" : "";
+        // 숏 청산 사유: 거래소 강제청산(LTV 95%) / 자체 청산(LTV 기준 도달) / 그 밖은 신호 청산
+        const coverTag = t.signal === "liquidation" ? " 숏 강제청산" : t.signal === "ltv_cover" ? " 숏 LTV청산" : " 숏청산";
+        const sideTag = t.side === "short" ? " 숏" : t.side === "cover" ? coverTag : "";
         const baseLabel = (t.is_real ? `${session.label} (R)` : session.label) + sideTag;
         const time = isoToUtcSec(t.ts) as UTCTimestamp;
         const isBuyOrder = t.side === "buy" || t.side === "cover";

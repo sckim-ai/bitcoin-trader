@@ -42,6 +42,8 @@ interface OptimizationState {
   slippage: number;
   /// 숏(코인빌리기 공매도)을 탐색에 포함 — 숏을 지원하는 전략(V15-ML)에만 영향
   allowShort: boolean;
+  /// 숏을 포함할 때 평가에 쓰는 숏 규모(자금 대비, 0.1 ~ 0.837). 탐색하지 않고 이 값으로 고정
+  shortSize: number;
   /// Out-of-sample window. Used for post-hoc overfitting checks via
   /// `evaluate_holdout`, and — when an `oos_` objective is selected — sent to
   /// the optimizer as `oos_since`/`oos_until` so NSGA-II scores against it
@@ -188,6 +190,7 @@ export const useOptimizationStore = create<OptimizationState>((set) => ({
   minReturn: 0,
   slippage: 0.05,
   allowShort: false,
+  shortSize: 0.5,
   holdoutSince: "2026-04-01",
   holdoutUntil: "2026-06-13",
 

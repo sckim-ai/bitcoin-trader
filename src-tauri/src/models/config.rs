@@ -30,6 +30,21 @@ pub struct OptimizerConfig {
     /// 고정하고 숏 진입·청산 기준을 함께 탐색한다. 끄면 스위치를 0으로 고정하고 숏 기준은 탐색하지 않는다.
     #[serde(default)]
     pub allow_short: bool,
+    /// 숏을 포함할 때 평가에 쓰는 숏 규모(자금 대비). 탐색하지 않고 이 값으로 고정하며, 해의 파라미터에
+    /// `v15_short_size`로 저장된다.
+    #[serde(default = "d_short_size")]
+    pub short_size: f64,
+}
+
+fn d_short_size() -> f64 {
+    0.5
+}
+
+impl OptimizerConfig {
+    /// 숏을 포함하면 그 규모, 아니면 `None` (`optimizable_ranges_for`의 인자).
+    pub fn short(&self) -> Option<f64> {
+        self.allow_short.then_some(self.short_size)
+    }
 }
 
 impl Default for OptimizerConfig {
@@ -46,6 +61,7 @@ impl Default for OptimizerConfig {
             patience: 0,
             slippage: 0.0,
             allow_short: false,
+            short_size: d_short_size(),
         }
     }
 }

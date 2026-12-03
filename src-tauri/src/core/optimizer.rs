@@ -545,29 +545,37 @@ fn tournament_select(individuals: &[Individual], rng: &mut impl Rng) -> usize {
 /// 아니다 — 범위에 두면 NSGA-II가 0%로 끌어내려 고빈도 해의 수익을 부풀린다.
 /// 시뮬레이션 편집기에는 남아야 하므로 strategy의 ranges가 아니라 여기서 거른다.
 /// 숏 규모와 이용수수료도 같은 이유로 고정한다 — 규모는 클수록 학습 구간 수익이 커져 상한으로
-/// 몰리는 위험 설정이고, 이용수수료는 거래소가 정한다.
+/// 몰리는 위험 설정이고, 이용수수료는 거래소가 정한다. 숏 규모는 사용자가 지정한 값으로 고정한다(`SHORT_SIZE`).
 const FIXED_PARAMS: &[&str] = &["v3_fee_rate", "v31_fee_rate", "v15_short_size", "v15_borrow_fee_day", "v15_short_max_days"];
 
 /// 숏 스위치 파라미터. 이름이 이 접두사로 시작하는 나머지 파라미터는 숏 전용 탐색 변수다.
 const SHORT_SWITCH: &str = "v15_short";
+/// 숏 규모 파라미터. 숏을 포함하면 지정값 하나로 좁힌 범위로 넣는다.
+const SHORT_SIZE: &str = "v15_short_size";
 
 /// NSGA-II가 실제로 탐색하는 파라미터 범위 (`FIXED_PARAMS` 제외, 숏 미포함).
 pub fn optimizable_ranges(strategy: &dyn Strategy) -> Vec<ParameterRange> {
-    optimizable_ranges_for(strategy, false)
+    optimizable_ranges_for(strategy, None)
 }
 
-/// `optimizable_ranges`에 숏 포함 여부를 반영한 것. 숏 스위치는 범위를 한 값(포함 1 / 미포함 0)으로
-/// 좁혀 모든 해가 같은 값을 갖게 하고, 미포함이면 숏 전용 변수는 탐색에서 뺀다. 스위치가 해의
-/// 파라미터에 남으므로 해를 시뮬레이션에 적용하면 숏 사용 여부도 함께 맞춰진다.
-pub fn optimizable_ranges_for(strategy: &dyn Strategy, allow_short: bool) -> Vec<ParameterRange> {
+/// `optimizable_ranges`에 숏 설정을 반영한 것. `short`는 숏을 포함할 때의 숏 규모, `None`이면 숏 미포함.
+/// 숏 스위치(포함 1 / 미포함 0)와 숏 규모는 범위를 한 값으로 좁혀 모든 해가 같은 값을 갖게 하고,
+/// 미포함이면 숏 전용 변수는 탐색에서 뺀다. 두 값이 해의 파라미터에 남으므로 해를 시뮬레이션에 적용하면
+/// 숏 사용 여부와 규모가 평가 때와 같게 맞춰진다.
+pub fn optimizable_ranges_for(strategy: &dyn Strategy, short: Option<f64>) -> Vec<ParameterRange> {
+    use crate::strategies::trend_band_v8::MAX_SHORT_SIZE;
     strategy
         .parameter_ranges()
         .into_iter()
-        .filter(|r| !FIXED_PARAMS.contains(&r.name.as_str()))
-        .filter(|r| allow_short || r.name == SHORT_SWITCH || !r.name.starts_with(SHORT_SWITCH))
+        .filter(|r| !FIXED_PARAMS.contains(&r.name.as_str()) || (short.is_some() && r.name == SHORT_SIZE))
+        .filter(|r| short.is_some() || r.name == SHORT_SWITCH || !r.name.starts_with(SHORT_SWITCH))
         .map(|mut r| {
             if r.name == SHORT_SWITCH {
-                r.min = if allow_short { 1.0 } else { 0.0 };
+                r.min = if short.is_some() { 1.0 } else { 0.0 };
+                r.max = r.min;
+            }
+            if let (true, Some(size)) = (r.name == SHORT_SIZE, short) {
+                r.min = size.clamp(r.min, MAX_SHORT_SIZE);
                 r.max = r.min;
             }
             r
@@ -936,7 +944,7 @@ impl Nsga2Optimizer {
         cancel_token: Option<Arc<AtomicBool>>,
         callback: Option<&dyn Fn(&GenerationResult)>,
     ) -> Vec<Individual> {
-        let ranges = optimizable_ranges_for(strategy, self.config.allow_short);
+        let ranges = optimizable_ranges_for(strategy, self.config.short());
         let pop_size = self.config.population_size;
         let generations = self.config.generations;
         let total_generations = start_generation + generations;
@@ -1272,6 +1280,49 @@ mod tests {
                 optimizable_ranges(reg.get(key).unwrap()).into_iter().map(|r| r.name).collect();
             assert!(!names.iter().any(|n| n.ends_with("fee_rate")), "{key} optimizes fee");
         }
+    }
+
+    #[test]
+    fn short_size_is_a_fixed_value_only_when_short_is_included() {
+        let reg = crate::strategies::StrategyRegistry::new();
+        let s = reg.get("V15-ML").unwrap();
+        let find = |short: Option<f64>, name: &str| optimizable_ranges_for(s, short).into_iter().find(|r| r.name == name).map(|r| (r.min, r.max));
+        // 숏 미포함: 스위치 0 고정, 숏 규모 · 숏 기준은 범위에 없다
+        assert_eq!(find(None, "v15_short"), Some((0.0, 0.0)));
+        assert_eq!(find(None, "v15_short_size"), None);
+        assert_eq!(find(None, "v15_short_in"), None);
+        // 숏 포함: 스위치 1 고정, 숏 규모는 지정값 고정, 숏 기준은 탐색
+        assert_eq!(find(Some(0.3), "v15_short"), Some((1.0, 1.0)));
+        assert_eq!(find(Some(0.3), "v15_short_size"), Some((0.3, 0.3)));
+        assert_eq!(find(Some(0.3), "v15_short_in"), Some((0.2, 1.0)));
+        // 상한(0.8372925)을 넘는 지정값은 상한으로, 하한 미만은 0.1로
+        assert_eq!(find(Some(1.0), "v15_short_size"), Some((0.8372925, 0.8372925)));
+        assert_eq!(find(Some(0.0), "v15_short_size"), Some((0.1, 0.1)));
+        // 수수료 · 이용수수료 · 최대 보유일은 숏을 포함해도 탐색하지 않는다
+        assert_eq!(find(Some(0.3), "v15_borrow_fee_day"), None);
+        assert_eq!(find(Some(0.3), "v15_short_max_days"), None);
+    }
+
+    #[test]
+    fn every_individual_carries_the_configured_short_size() {
+        use crate::models::market::{Candle, IndicatorSet, MarketData};
+        let data: Vec<MarketData> = (0..200)
+            .map(|i| MarketData {
+                candle: Candle {
+                    timestamp: chrono::DateTime::from_timestamp(1_600_000_000 + i as i64 * 3600, 0).unwrap(),
+                    open: 100.0, high: 101.0, low: 99.0, close: 100.0 + (i % 7) as f64, volume: 1.0,
+                },
+                indicators: IndicatorSet { ml_signal: (i % 5) as f64 / 4.0, ml_short_signal: ((i + 2) % 5) as f64 / 4.0, ..Default::default() },
+            })
+            .collect();
+        let reg = crate::strategies::StrategyRegistry::new();
+        let cfg = OptimizerConfig {
+            population_size: 12, generations: 3, objectives: vec!["total_return".into()], allow_short: true, short_size: 0.3,
+            ..Default::default()
+        };
+        let pop = Nsga2Optimizer::new(cfg).run_windows(Window::full(&data), None, reg.get("V15-ML").unwrap(), None, 0, None, None);
+        assert!(!pop.is_empty());
+        assert!(pop.iter().all(|i| i.parameters.v15_short == 1.0 && i.parameters.v15_short_size == 0.3));
     }
 
     #[test]

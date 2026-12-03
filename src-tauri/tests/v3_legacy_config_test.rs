@@ -954,6 +954,7 @@ fn v3_nsga2_reoptimize_on_clean_day_psy() {
         patience: 0,
         slippage: 0.0,
         allow_short: false,
+        short_size: 0.5,
     };
     let optimizer = Nsga2Optimizer::new(config);
     let start_t = std::time::Instant::now();

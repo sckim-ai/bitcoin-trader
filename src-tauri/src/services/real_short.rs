@@ -23,10 +23,9 @@ use std::sync::{Arc, Mutex};
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
-/// 진입 LTV: 담보 = 빌리는 금액 ÷ 0.6.
-pub const ENTRY_LTV: f64 = 0.60;
-/// 이 LTV 이상이면 거래소 강제청산(95%, 수수료 1%)을 기다리지 않고 스스로 청산한다. 진입 60% 기준 +33%.
-pub const COVER_LTV: f64 = 0.80;
+// 진입 LTV · 자체 청산 LTV · 규모 상한은 시뮬레이션과 같은 정의를 쓴다.
+use crate::strategies::trend_band_v8::{cover_ltv, COLLATERAL_SHARE, ENTRY_LTV, LIMIT_MARGIN, MAX_SHORT_SIZE};
+
 /// 대여 기간은 30일(만기 시 강제청산). 28일째에 청산한다.
 pub const LOAN_MAX_DAYS: f64 = 28.0;
 /// Upbit 최소 대여 금액 / KRW 담보 최소 금액.
@@ -40,23 +39,20 @@ const TRADE_FEE_RATE: f64 = 0.0005;
 pub const SHORT_FAILED_SIGNAL: &str = "short (실패)";
 pub const FOREIGN_LOAN_SIGNAL: &str = "loan (외부)";
 
-/// 거래소 한도에 두는 여유. Upbit는 빌리는 수량을 요청 시점의 현재가로 환산해 한도와 비교한다
-/// (2026-12-03 신청 테스트 실측: 현재가 환산 30,000,300원 통과, 30,009,000원 거절, 한도 30,000,000원).
-/// 수량은 매수호가로 계산하므로 호가 차이(1틱 ≈ 0.05%)와 계산 ~ 요청 사이의 가격 변동만큼 남긴다.
-const LIMIT_MARGIN: f64 = 0.995;
-
 /// (빌릴 금액, 담보) — 둘 다 KRW. 최소 금액에 못 미치면 `None`.
 ///
-/// 빌릴 금액 = 잔고 × 숏 규모. 세션 상한 · 거래소 한도(`limit_krw`)를 넘으면 그 값까지만 빌린다.
-/// 담보가 잔고를 넘지 않도록 잔고 × 0.6도 넘지 않는다.
+/// 빌릴 금액 = 잔고 × 숏 규모. 세션 상한 · 거래소 한도(`limit_krw`)를 넘으면 그 값까지만 빌리고,
+/// 잔고 × `MAX_SHORT_SIZE`(0.837, 거래소 최대 LTV 0.85 기준)도 넘지 않는다.
+/// 담보는 빌릴 금액 ÷ 0.6(진입 LTV 0.60). 그 값이 잔고의 99%를 넘는 규모(0.594 초과)에서는 잔고의 99%를
+/// 담보로 넣어 진입 LTV가 그만큼 오른다 — 시뮬레이션의 `entry_ltv`와 같은 규칙.
 /// 잔고는 **빌리기 전** 값이어야 한다(빌리면 담보만큼 KRW 잔고가 줄어 보인다).
 pub fn short_sizing(krw_balance: f64, size: f64, cap: Option<f64>, limit_krw: Option<f64>) -> Option<(f64, f64)> {
     let borrow = (krw_balance * size)
         .min(cap.unwrap_or(f64::INFINITY))
-        .min(krw_balance * ENTRY_LTV * 0.99)
+        .min(krw_balance * MAX_SHORT_SIZE)
         .min(limit_krw.unwrap_or(f64::INFINITY) * LIMIT_MARGIN)
         .floor();
-    let collateral = (borrow / ENTRY_LTV).ceil();
+    let collateral = (borrow / ENTRY_LTV).ceil().min((krw_balance * COLLATERAL_SHARE).floor());
     (borrow >= MIN_BORROW_KRW && collateral >= MIN_COLLATERAL_KRW).then_some((borrow, collateral))
 }
 
@@ -96,7 +92,7 @@ impl CoverReason {
     fn label(self) -> &'static str {
         match self {
             CoverReason::Signal => "청산 신호",
-            CoverReason::Ltv => "LTV 80% 이상 (강제청산 전 자체 청산)",
+            CoverReason::Ltv => "LTV가 자체 청산 기준 이상 (강제청산 전 자체 청산)",
             CoverReason::Term => "대여 만기 임박 (28일)",
         }
     }
@@ -106,8 +102,9 @@ impl CoverReason {
 ///
 /// 청산 신호가 난 봉만 보지 않고 "전략의 현재 포지션이 숏이 아니면" 청산한다. 그 봉의 사이클을 놓쳐도
 /// (앱이 꺼져 있었음 등) 다음 사이클에 청산되게 하려는 것이다 — 숏은 손실 한도가 없다.
-pub fn cover_reason(sim_position: i32, ltv: Option<f64>, age_days: f64, max_days: f64) -> Option<CoverReason> {
-    if ltv.is_some_and(|v| v >= COVER_LTV) {
+/// `cover_at`은 이 대여의 자체 청산 LTV(`loan_cover_ltv`).
+pub fn cover_reason(sim_position: i32, ltv: Option<f64>, cover_at: f64, age_days: f64, max_days: f64) -> Option<CoverReason> {
+    if ltv.is_some_and(|v| v >= cover_at) {
         Some(CoverReason::Ltv)
     } else if age_days >= max_days {
         Some(CoverReason::Term)
@@ -116,6 +113,17 @@ pub fn cover_reason(sim_position: i32, ltv: Option<f64>, age_days: f64, max_days
     } else {
         None
     }
+}
+
+/// 대여 한 건의 자체 청산 LTV. 진입 LTV는 그 대여의 실제 값(빌린 수량 × 진입가 ÷ 담보)으로 잡는다 —
+/// 세션 상한이나 거래소 한도로 금액이 줄면 규모 설정과 다른 LTV로 들어가기 때문이다.
+/// 아직 팔지 않아 진입가가 없으면 기본 진입 LTV 기준.
+pub fn loan_cover_ltv(p: &LendingPosition) -> f64 {
+    let entry = match p.entry_price() {
+        Some(px) if p.collateral_krw > 0.0 => p.borrowed_volume * px / p.collateral_krw,
+        _ => ENTRY_LTV,
+    };
+    cover_ltv(entry)
 }
 
 /// 거래 내역(`/v1/lendings/transactions`)에서 원화로 빠진 이용수수료 합계.
@@ -236,11 +244,12 @@ impl ShortCycle<'_> {
             .map(|t| t.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
         let age_days = (Utc::now() - opened).num_seconds() as f64 / 86_400.0;
+        let cover_at = loan_cover_ltv(&p);
         crate::live_log!(
-            "[real short] session={} loan={} ltv={:?} age={:.1}d sim_pos={} sold={:.8}/{:.8}",
-            s.id, uuid, p.last_ltv, age_days, self.sim_position, p.sold_volume, p.borrowed_volume,
+            "[real short] session={} loan={} ltv={:?} (자체 청산 {:.3}) age={:.1}d sim_pos={} sold={:.8}/{:.8}",
+            s.id, uuid, p.last_ltv, cover_at, age_days, self.sim_position, p.sold_volume, p.borrowed_volume,
         );
-        match cover_reason(self.sim_position, p.last_ltv, age_days, self.max_days) {
+        match cover_reason(self.sim_position, p.last_ltv, cover_at, age_days, self.max_days) {
             Some(reason) => self.cover(&mut p, reason).await.map(Some),
             None => {
                 self.sell_borrowed(&mut p).await?;
@@ -541,10 +550,14 @@ mod tests {
         assert_eq!(short_sizing(45_000_000.0, 0.5, Some(30_000.0), None), Some((30_000.0, 50_000.0)));
         // 상한 없음: 잔고의 절반을 빌리고 담보는 그 1/0.6
         assert_eq!(short_sizing(1_200_000.0, 0.5, None, None), Some((600_000.0, 1_000_000.0)));
-        // 규모가 커도 담보가 잔고를 넘지 않는다 (빌릴 금액 ≤ 잔고 × 0.6 × 0.99)
+        // 규모 0.594 이하는 담보 = 빌릴 금액 ÷ 0.6 (진입 LTV 0.60)
+        assert_eq!(short_sizing(1_000_000.0, 0.594, None, None), Some((594_000.0, 990_000.0)));
+        // 그보다 크면 담보는 잔고의 99%로 고정되고 진입 LTV가 오른다: 규모 0.7 → LTV 0.707
+        assert_eq!(short_sizing(1_000_000.0, 0.7, None, None), Some((700_000.0, 990_000.0)));
+        // 규모가 1.0이어도 잔고 × 0.8372925까지만 빌린다 (거래소 최대 LTV 0.85 × 담보 0.99 × 가격 여유 0.995)
         let (borrow, collateral) = short_sizing(1_000_000.0, 1.0, None, None).unwrap();
-        assert_eq!(borrow, 594_000.0);
-        assert!(collateral <= 1_000_000.0);
+        assert_eq!((borrow, collateral), (837_292.0, 990_000.0));
+        assert!(borrow / collateral < 0.85);
         // 최소 금액 미만이면 진입하지 않는다
         assert_eq!(short_sizing(15_000.0, 0.5, None, None), None);
         assert_eq!(short_sizing(45_000_000.0, 0.5, Some(9_000.0), None), None);
@@ -602,8 +615,27 @@ mod tests {
             ((0, Some(0.85), 29.0), Some(Ltv)),     // 여러 사유가 겹치면 LTV가 먼저
         ];
         for ((pos, ltv, age), want) in cases {
-            assert_eq!(cover_reason(pos, ltv, age, 28.0), want, "{pos} {ltv:?} {age}");
+            assert_eq!(cover_reason(pos, ltv, 0.80, age, 28.0), want, "{pos} {ltv:?} {age}");
         }
+        // 최대 규모로 들어간 대여(진입 LTV 0.846)는 기준이 0.896: 0.86에서는 유지, 0.90에서 청산
+        assert_eq!(cover_reason(-1, Some(0.86), 0.89575, 1.0, 28.0), None);
+        assert_eq!(cover_reason(-1, Some(0.90), 0.89575, 1.0, 28.0), Some(Ltv));
+    }
+
+    #[test]
+    fn cover_ltv_follows_the_loan_entry_ltv() {
+        let loan = |borrowed: f64, sold_krw: f64, collateral: f64| LendingPosition {
+            id: 1, session_id: 1, borrow_identifier: "x".into(), lending_uuid: None, currency: "ETH".into(),
+            borrowed_volume: borrowed, collateral_krw: collateral, sold_volume: if sold_krw > 0.0 { borrowed } else { 0.0 }, sold_krw,
+            bought_volume: 0.0, bought_krw: 0.0, state: "open".into(), fee_krw: None, opened_at: String::new(),
+            expire_at: None, closed_at: None, last_ltv: None,
+        };
+        // 2026-11-29 실제 대여: 0.01341081 ETH를 29,999.98원에 팔고 담보 5만 원 → 진입 LTV 0.60 → 기준 0.80
+        assert!((loan_cover_ltv(&loan(0.01341081, 29_999.98197, 50_000.0)) - 0.80).abs() < 1e-9);
+        // 잔고 100만 · 규모 1.0: 837,292원어치를 빌려 팔고 담보 99만 → 진입 LTV 0.8457 → 기준 0.8957
+        assert!((loan_cover_ltv(&loan(0.4, 837_292.0, 990_000.0)) - (837_292.0 / 990_000.0 + 0.05)).abs() < 1e-9);
+        // 아직 팔지 않은 대여는 기본 기준
+        assert_eq!(loan_cover_ltv(&loan(0.4, 0.0, 990_000.0)), 0.80);
     }
 
     #[test]

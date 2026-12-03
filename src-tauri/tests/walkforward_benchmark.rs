@@ -114,6 +114,7 @@ fn walkforward_benchmark() {
         min_return: 0.0,
         patience: env_or("WF_PATIENCE", 30),
         allow_short: false,
+        short_size: 0.5,
         // 최적화도 평가와 같은 비용을 보게 한다 (WF_OPT_SLIPPAGE로 따로 지정 가능)
         slippage: env_or("WF_OPT_SLIPPAGE", slippage),
     };

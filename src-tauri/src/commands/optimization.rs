@@ -53,6 +53,8 @@ pub struct OptimizationConfig {
     pub slippage: Option<f64>,
     /// 숏(코인빌리기 공매도)을 탐색에 포함할지. 숏을 지원하는 전략(V15-ML)에만 영향.
     pub allow_short: Option<bool>,
+    /// 숏을 포함할 때의 숏 규모(자금 대비). 없으면 0.5. 탐색하지 않고 이 값으로 평가한다.
+    pub short_size: Option<f64>,
     pub since: Option<String>,
     pub until: Option<String>,
     /// Out-of-sample window. Only loaded when an `oos_` objective was
@@ -324,6 +326,7 @@ pub async fn start_optimization(
         patience: config.patience.unwrap_or(0),
         slippage: config.slippage.unwrap_or(DEFAULT_SLIPPAGE).max(0.0),
         allow_short: config.allow_short.unwrap_or(false),
+        short_size: config.short_size.unwrap_or(OptimizerConfig::default().short_size),
     };
 
     // Persist the run record upfront so even cancelled/errored runs are
@@ -338,6 +341,7 @@ pub async fn start_optimization(
             "patience": opt_config.patience,
             "slippage": opt_config.slippage,
             "allow_short": opt_config.allow_short,
+            "short_size": opt_config.short_size,
             "since": config.since,
             "until": config.until,
             "oos_since": if wants_oos { config.oos_since.clone() } else { None },
@@ -396,7 +400,7 @@ pub async fn start_optimization(
     tauri::async_runtime::spawn(async move {
         let started = std::time::Instant::now();
         let strategy = registry.get(&registry_key).expect("strategy registered");
-        let ranges = optimizable_ranges_for(strategy, opt_config.allow_short);
+        let ranges = optimizable_ranges_for(strategy, opt_config.short());
         let param_names: Vec<String> = ranges.iter().map(|r| r.name.clone()).collect();
 
         let worker_db = rusqlite::Connection::open(&db_path).ok();
@@ -846,8 +850,10 @@ pub fn evaluate_holdout(
     const ROBUST_SAMPLES: u64 = 8;
     const ROBUST_SCALE: f64 = 0.05;
     // 숏을 쓰는 해면 이웃 평가에서도 숏을 켠 채 숏 기준까지 흔든다
-    let allow_short = solutions.first().and_then(|m| m.get("v15_short")).is_some_and(|v| *v >= 0.5);
-    let ranges = optimizable_ranges_for(strategy, allow_short);
+    // 숏 규모는 그 해에 저장된 값(이전 실행의 해에는 없으므로 당시 평가값 0.5)
+    let short = solutions.first().filter(|m| m.get("v15_short").is_some_and(|v| *v >= 0.5))
+        .map(|m| m.get("v15_short_size").copied().unwrap_or(OptimizerConfig::default().short_size));
+    let ranges = optimizable_ranges_for(strategy, short);
 
     let results = solutions
         .par_iter()

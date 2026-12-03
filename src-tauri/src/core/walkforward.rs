@@ -254,7 +254,9 @@ pub fn select<'a>(
     if *rule != SelectRule::Robust {
         return feasible[0];
     }
-    let ranges = optimizable_ranges_for(strategy, feasible[0].parameters.v15_short >= 0.5);
+    // 이웃 평가도 그 해의 숏 설정(사용 여부 · 규모)을 그대로 둔다
+    let best = &feasible[0].parameters;
+    let ranges = optimizable_ranges_for(strategy, (best.v15_short >= 0.5).then_some(best.v15_short_size));
     let scores: Vec<f64> = feasible
         .iter()
         .take(10)
@@ -308,10 +310,11 @@ pub fn evaluate_test(
         open_spans_start || r.trades.iter().any(|t| !t.is_short() && t.buy_index < test_idx && t.sell_index >= test_idx);
     // 숏은 fold 안에서 왕복 비용을 모두 매긴다(경계 비용 연결은 롱 보유만 다룬다). 운용 시작 전에
     // 들어간 숏은 시작 시점 종가에 진입한 것으로 본다.
-    let short_net = |entry_idx: usize, entry_px: f64, exit_idx: usize, exit_px: f64, w: f64| {
+    // `extra`: 강제청산 수수료(거래 기록의 청산 사유가 `liquidation`일 때)
+    let short_net = |entry_idx: usize, entry_px: f64, exit_idx: usize, exit_px: f64, w: f64, extra: f64| {
         let (from, px) = if entry_idx >= test_idx { (entry_idx, entry_px) } else { (start, base) };
         let days = (data[exit_idx].candle.timestamp - data[from].candle.timestamp).num_seconds() as f64 / 86400.0;
-        w * ((px - exit_px) / px - st.fee_day * days - 2.0 * cost)
+        w * ((px - exit_px) / px - st.fee_day * days - 2.0 * cost - extra)
     };
     // 운용 기간 안의 매매 비용만 여기서 매긴다 (시작 시점 보유분의 진입, 끝 시점 보유분의 청산은 경계 비용)
     let mut nets: Vec<f64> = r
@@ -320,7 +323,8 @@ pub fn evaluate_test(
         .filter(|t| t.sell_index >= test_idx)
         .map(|t| {
             if t.is_short() {
-                short_net(t.buy_index, t.buy_price, t.sell_index, t.sell_price, t.weight)
+                let extra = if t.sell_signal == "liquidation" { crate::strategies::trend_band_v8::LIQUIDATION_FEE } else { 0.0 };
+                short_net(t.buy_index, t.buy_price, t.sell_index, t.sell_price, t.weight, extra)
             } else if t.buy_index >= test_idx {
                 (t.sell_price / t.buy_price) * (1.0 - cost).powi(2) - 1.0
             } else {
@@ -334,7 +338,7 @@ pub fn evaluate_test(
         nets.push(if open_spans_start { last / base - 1.0 } else { (last / r.last_buy_price) * (1.0 - cost) - 1.0 });
     } else if r.last_position == -1 && r.last_buy_price > 0.0 {
         let entry_idx = last_idx.saturating_sub(r.last_hold_bars.max(0) as usize);
-        nets.push(short_net(entry_idx, r.last_buy_price, last_idx, data[last_idx].candle.close, st.size));
+        nets.push(short_net(entry_idx, r.last_buy_price, last_idx, data[last_idx].candle.close, st.size, 0.0));
     }
     let (mut eq, mut peak, mut max_dd) = (1.0_f64, 1.0_f64, 0.0_f64);
     for n in &nets {
@@ -393,7 +397,7 @@ pub fn run_repeat(
     cancel: &Arc<AtomicBool>,
     on_fold: &mut dyn FnMut(usize),
 ) -> Option<Vec<FoldOutcome>> {
-    let ranges = optimizable_ranges_for(strategy, cfg.optimizer.allow_short);
+    let ranges = optimizable_ranges_for(strategy, cfg.optimizer.short());
     let cost = 0.0005 + cfg.slippage;
     let mut rows = Vec::with_capacity(folds.len());
     for (i, (f, fd)) in folds.iter().zip(data).enumerate() {
@@ -591,7 +595,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(seen, vec![0, 1]);
         assert!(rows[0].is_trades >= 0.0 && rows[0].is_p25.is_finite());
-        let names: Vec<String> = optimizable_ranges_for(v8, false).into_iter().map(|r| r.name).collect();
+        let names: Vec<String> = optimizable_ranges_for(v8, None).into_iter().map(|r| r.name).collect();
         assert!(!rows[0].params.is_empty() && rows[0].params.keys().all(|k| names.contains(k)));
         // 시작 전 취소 → None
         assert!(run_repeat(v8, &folds, &data, &c, &Arc::new(AtomicBool::new(true)), &mut |_| {}).is_none());

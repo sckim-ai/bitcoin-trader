@@ -149,6 +149,7 @@ export default function OptimizationPage() {
     minReturn,
     slippage,
     allowShort,
+    shortSize,
     holdoutSince,
     holdoutUntil,
     holdoutResults,
@@ -227,6 +228,7 @@ export default function OptimizationPage() {
         min_return: minReturn,
         slippage: slippage / 100,
         allow_short: allowShort && SHORT_STRATEGIES.includes(selectedStrategy),
+        short_size: shortSize,
         since: `${since}T00:00:00Z`,
         until: `${until}T23:59:59Z`,
         // `oos_` 목적함수가 있으면 최적화에 쓰고, 없으면 세대마다 front의 holdout 평가에 쓴다.
@@ -264,7 +266,7 @@ export default function OptimizationPage() {
         setError("No stored generations for that run.");
         return;
       }
-      let c: Partial<{ market: string; timeframe: string; since: string; until: string; allow_short: boolean }> = {};
+      let c: Partial<{ market: string; timeframe: string; since: string; until: string; allow_short: boolean; short_size: number }> = {};
       if (run.constraints) {
         try { c = JSON.parse(run.constraints); } catch { /* legacy row */ }
       }
@@ -275,6 +277,8 @@ export default function OptimizationPage() {
         ...(c.since ? { since: c.since.slice(0, 10) } : {}),
         ...(c.until ? { until: c.until.slice(0, 10) } : {}),
         allowShort: c.allow_short === true,
+        // 숏 규모 입력이 생기기 전의 실행은 0.5로 평가했다
+        shortSize: c.short_size ?? 0.5,
       });
       loadRunLatest(run.id, view);
     } catch (e) {
@@ -715,7 +719,7 @@ export default function OptimizationPage() {
             {SHORT_STRATEGIES.includes(selectedStrategy) && (
               <label
                 className="flex items-center gap-2 self-end pb-2 text-sm text-zinc-300 cursor-pointer select-none"
-                title="켜면 하락 예측 시 코인을 빌려 파는 숏까지 포함해 최적화합니다(숏 진입·청산 기준을 함께 탐색). 끄면 롱만 최적화합니다. 숏 규모와 이용수수료는 기본값(자금의 50%, 하루 0.05%)으로 평가하고 탐색하지 않습니다."
+                title="켜면 하락 예측 시 코인을 빌려 파는 숏까지 포함해 최적화합니다(숏 진입·청산 기준을 함께 탐색). 끄면 롱만 최적화합니다. 숏 규모는 오른쪽 입력값으로, 이용수수료는 하루 0.05%로 평가하고 둘 다 탐색하지 않습니다."
               >
                 <input
                   type="checkbox"
@@ -725,6 +729,17 @@ export default function OptimizationPage() {
                 />
                 숏 포함 (코인빌리기)
               </label>
+            )}
+            {SHORT_STRATEGIES.includes(selectedStrategy) && allowShort && (
+              <NumberInput
+                label="숏 규모 (0.1 ~ 0.837)"
+                value={shortSize}
+                onValueChange={(v) => patchConfig({ shortSize: v })}
+                min={0.1}
+                max={0.837}
+                step={0.05}
+                title="자금 대비 빌려서 파는 비율. 모든 해를 이 값으로 평가하고, 해를 시뮬레이션에 적용하면 같은 값이 들어갑니다. 0.837은 거래소 최대 LTV 85% 기준의 상한이고, 넘는 값은 0.837로 계산합니다. 0.594를 넘으면 진입 LTV가 60%보다 높아져 자체 청산 · 강제청산에 가까워집니다."
+              />
             )}
           </div>
 
