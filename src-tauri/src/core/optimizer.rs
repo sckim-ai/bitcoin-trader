@@ -2,9 +2,10 @@ use crate::models::config::{OptimizerConfig, ParameterRange};
 use crate::models::market::MarketData;
 use crate::models::trading::{SimulationResult, TradingParameters};
 use crate::strategies::Strategy;
+use chrono::Datelike;
 use rand::Rng;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -51,6 +52,8 @@ pub struct GenerationResult<'a> {
     /// Reference to the current Pareto front (rank 0) for realtime
     /// rendering. Borrow is short — callback must not retain across calls.
     pub front: &'a [Individual],
+    /// 이번 세대 인구 전체 (front 포함, `rank`로 구분) — UI의 전체 해 표시용.
+    pub population: &'a [Individual],
 }
 
 pub struct Nsga2Optimizer {
@@ -161,6 +164,57 @@ pub fn get_parameter(params: &TradingParameters, name: &str) -> f64 {
         "v7_train_ratio" => params.v7_train_ratio,
         "v7_prob_threshold" => params.v7_prob_threshold,
         "v7_l2_reg" => params.v7_l2_reg,
+        "v51_urgent_buy_vr_lo" => params.v51_urgent_buy_vr_lo,
+        "v51_urgent_buy_vr_hi" => params.v51_urgent_buy_vr_hi,
+        "v51_buy_vr_lo" => params.v51_buy_vr_lo,
+        "v51_buy_vr_hi" => params.v51_buy_vr_hi,
+        "v51_sell_vr_lo" => params.v51_sell_vr_lo,
+        "v51_sell_vr_hi" => params.v51_sell_vr_hi,
+        "v8_sma_days" => params.v8_sma_days,
+        "v8_band" => params.v8_band,
+        "v8_slope_days" => params.v8_slope_days,
+        "v8_band_exit" => params.v8_band_exit,
+        "v8_check_hours" => params.v8_check_hours,
+        "v8_confirm_hours" => params.v8_confirm_hours,
+        "v8_ema" => params.v8_ema,
+        "v8_stop_loss" => params.v8_stop_loss,
+        "v8_trail" => params.v8_trail,
+        "v8_cooldown_hours" => params.v8_cooldown_hours,
+        "v9_btc_sma_days" => params.v9_btc_sma_days,
+        "v9_btc_band" => params.v9_btc_band,
+        "v8_bb_k_in" => params.v8_bb_k_in,
+        "v8_bb_k_out" => params.v8_bb_k_out,
+        "v13_n" => params.v13_n,
+        "v13_base_hours" => params.v13_base_hours,
+        "v13_ratio" => params.v13_ratio,
+        "v13_k" => params.v13_k,
+        "v13_check_hours" => params.v13_check_hours,
+        "v14_bb_hours" => params.v14_bb_hours,
+        "v14_vol_lb" => params.v14_vol_lb,
+        "v14_bv_k" => params.v14_bv_k,
+        "v14_bv_n" => params.v14_bv_n,
+        "v14_bz" => params.v14_bz,
+        "v14_bz_dir" => params.v14_bz_dir,
+        "v14_bz_n" => params.v14_bz_n,
+        "v14_b_mode" => params.v14_b_mode,
+        "v14_b_win" => params.v14_b_win,
+        "v14_sv_k" => params.v14_sv_k,
+        "v14_sv_n" => params.v14_sv_n,
+        "v14_sz" => params.v14_sz,
+        "v14_sz_n" => params.v14_sz_n,
+        "v14_sz_exit" => params.v14_sz_exit,
+        "v14_s_mode" => params.v14_s_mode,
+        "v14_s_win" => params.v14_s_win,
+        "v14_sl" => params.v14_sl,
+        "v14_max_hold" => params.v14_max_hold,
+        "v15_in" => params.v15_in,
+        "v15_out" => params.v15_out,
+        "v15_short" => params.v15_short,
+        "v15_short_in" => params.v15_short_in,
+        "v15_short_out" => params.v15_short_out,
+        "v15_short_size" => params.v15_short_size,
+        "v15_borrow_fee_day" => params.v15_borrow_fee_day,
+        "v15_short_max_days" => params.v15_short_max_days,
         _ => 0.0,
     }
 }
@@ -269,6 +323,57 @@ pub fn set_parameter(params: &mut TradingParameters, name: &str, value: f64) {
         "v7_train_ratio" => params.v7_train_ratio = value,
         "v7_prob_threshold" => params.v7_prob_threshold = value,
         "v7_l2_reg" => params.v7_l2_reg = value,
+        "v51_urgent_buy_vr_lo" => params.v51_urgent_buy_vr_lo = value,
+        "v51_urgent_buy_vr_hi" => params.v51_urgent_buy_vr_hi = value,
+        "v51_buy_vr_lo" => params.v51_buy_vr_lo = value,
+        "v51_buy_vr_hi" => params.v51_buy_vr_hi = value,
+        "v51_sell_vr_lo" => params.v51_sell_vr_lo = value,
+        "v51_sell_vr_hi" => params.v51_sell_vr_hi = value,
+        "v8_sma_days" => params.v8_sma_days = value,
+        "v8_band" => params.v8_band = value,
+        "v8_slope_days" => params.v8_slope_days = value,
+        "v8_band_exit" => params.v8_band_exit = value,
+        "v8_check_hours" => params.v8_check_hours = value,
+        "v8_confirm_hours" => params.v8_confirm_hours = value,
+        "v8_ema" => params.v8_ema = value,
+        "v8_stop_loss" => params.v8_stop_loss = value,
+        "v8_trail" => params.v8_trail = value,
+        "v8_cooldown_hours" => params.v8_cooldown_hours = value,
+        "v9_btc_sma_days" => params.v9_btc_sma_days = value,
+        "v9_btc_band" => params.v9_btc_band = value,
+        "v8_bb_k_in" => params.v8_bb_k_in = value,
+        "v8_bb_k_out" => params.v8_bb_k_out = value,
+        "v13_n" => params.v13_n = value,
+        "v13_base_hours" => params.v13_base_hours = value,
+        "v13_ratio" => params.v13_ratio = value,
+        "v13_k" => params.v13_k = value,
+        "v13_check_hours" => params.v13_check_hours = value,
+        "v14_bb_hours" => params.v14_bb_hours = value,
+        "v14_vol_lb" => params.v14_vol_lb = value,
+        "v14_bv_k" => params.v14_bv_k = value,
+        "v14_bv_n" => params.v14_bv_n = value,
+        "v14_bz" => params.v14_bz = value,
+        "v14_bz_dir" => params.v14_bz_dir = value,
+        "v14_bz_n" => params.v14_bz_n = value,
+        "v14_b_mode" => params.v14_b_mode = value,
+        "v14_b_win" => params.v14_b_win = value,
+        "v14_sv_k" => params.v14_sv_k = value,
+        "v14_sv_n" => params.v14_sv_n = value,
+        "v14_sz" => params.v14_sz = value,
+        "v14_sz_n" => params.v14_sz_n = value,
+        "v14_sz_exit" => params.v14_sz_exit = value,
+        "v14_s_mode" => params.v14_s_mode = value,
+        "v14_s_win" => params.v14_s_win = value,
+        "v14_sl" => params.v14_sl = value,
+        "v14_max_hold" => params.v14_max_hold = value,
+        "v15_in" => params.v15_in = value,
+        "v15_out" => params.v15_out = value,
+        "v15_short" => params.v15_short = value,
+        "v15_short_in" => params.v15_short_in = value,
+        "v15_short_out" => params.v15_short_out = value,
+        "v15_short_size" => params.v15_short_size = value,
+        "v15_borrow_fee_day" => params.v15_borrow_fee_day = value,
+        "v15_short_max_days" => params.v15_short_max_days = value,
         _ => {}
     }
 }
@@ -436,101 +541,319 @@ fn tournament_select(individuals: &[Individual], rng: &mut impl Rng) -> usize {
     }
 }
 
+/// 최적화 대상에서 제외하는 파라미터. 수수료는 시장이 정하는 비용이지 튜닝 손잡이가
+/// 아니다 — 범위에 두면 NSGA-II가 0%로 끌어내려 고빈도 해의 수익을 부풀린다.
+/// 시뮬레이션 편집기에는 남아야 하므로 strategy의 ranges가 아니라 여기서 거른다.
+/// 숏 규모와 이용수수료도 같은 이유로 고정한다 — 규모는 클수록 학습 구간 수익이 커져 상한으로
+/// 몰리는 위험 설정이고, 이용수수료는 거래소가 정한다.
+const FIXED_PARAMS: &[&str] = &["v3_fee_rate", "v31_fee_rate", "v15_short_size", "v15_borrow_fee_day", "v15_short_max_days"];
+
+/// 숏 스위치 파라미터. 이름이 이 접두사로 시작하는 나머지 파라미터는 숏 전용 탐색 변수다.
+const SHORT_SWITCH: &str = "v15_short";
+
+/// NSGA-II가 실제로 탐색하는 파라미터 범위 (`FIXED_PARAMS` 제외, 숏 미포함).
+pub fn optimizable_ranges(strategy: &dyn Strategy) -> Vec<ParameterRange> {
+    optimizable_ranges_for(strategy, false)
+}
+
+/// `optimizable_ranges`에 숏 포함 여부를 반영한 것. 숏 스위치는 범위를 한 값(포함 1 / 미포함 0)으로
+/// 좁혀 모든 해가 같은 값을 갖게 하고, 미포함이면 숏 전용 변수는 탐색에서 뺀다. 스위치가 해의
+/// 파라미터에 남으므로 해를 시뮬레이션에 적용하면 숏 사용 여부도 함께 맞춰진다.
+pub fn optimizable_ranges_for(strategy: &dyn Strategy, allow_short: bool) -> Vec<ParameterRange> {
+    strategy
+        .parameter_ranges()
+        .into_iter()
+        .filter(|r| !FIXED_PARAMS.contains(&r.name.as_str()))
+        .filter(|r| allow_short || r.name == SHORT_SWITCH || !r.name.starts_with(SHORT_SWITCH))
+        .map(|mut r| {
+            if r.name == SHORT_SWITCH {
+                r.min = if allow_short { 1.0 } else { 0.0 };
+                r.max = r.min;
+            }
+            r
+        })
+        .collect()
+}
+
+/// 범위로 clamp 후 `step` 그리드에 반올림. 0.98731 같은 초정밀 값으로
+/// 학습 구간에 미세조정되는 것을 막아, 넓고 평평한 영역의 해를 찾게 한다.
+fn snap(range: &ParameterRange, v: f64) -> f64 {
+    let v = v.clamp(range.min, range.max);
+    if range.step <= 0.0 {
+        return v;
+    }
+    let snapped = range.min + ((v - range.min) / range.step).round() * range.step;
+    // 부동소수 잡음 제거 (0.30000000000000004 → 0.3)
+    ((snapped.min(range.max)) * 1e9).round() / 1e9
+}
+
+fn random_value(range: &ParameterRange, rng: &mut impl Rng) -> f64 {
+    snap(range, rng.gen::<f64>() * (range.max - range.min) + range.min)
+}
+
+/// SBX(Simulated Binary Crossover, η=15) — 변수마다 독립적으로 섞는다.
+/// 이전 방식(전 변수 공통 alpha 블렌딩)은 자식이 두 부모를 잇는 선분 위에만
+/// 생겨 고차원(V5 ≈ 46개)에서 다양성이 빠르게 소실되고 조기 수렴했다.
 fn crossover(
     p1: &TradingParameters,
     p2: &TradingParameters,
     ranges: &[ParameterRange],
     rng: &mut impl Rng,
 ) -> TradingParameters {
+    const ETA: f64 = 15.0;
     let mut child = p1.clone();
-    let alpha: f64 = rng.gen();
     for range in ranges {
         let v1 = get_parameter(p1, &range.name);
         let v2 = get_parameter(p2, &range.name);
-        let blended = alpha * v1 + (1.0 - alpha) * v2;
-        let clamped = blended.clamp(range.min, range.max);
-        set_parameter(&mut child, &range.name, clamped);
+        let v = if rng.gen::<f64>() < 0.5 || (v1 - v2).abs() < 1e-12 {
+            // 이 변수는 교차하지 않고 한쪽 부모 값을 그대로 물려받는다 (uniform).
+            if rng.gen::<bool>() { v1 } else { v2 }
+        } else {
+            let u: f64 = rng.gen();
+            let beta = if u <= 0.5 {
+                (2.0 * u).powf(1.0 / (ETA + 1.0))
+            } else {
+                (1.0 / (2.0 * (1.0 - u))).powf(1.0 / (ETA + 1.0))
+            };
+            let sign = if rng.gen::<bool>() { 1.0 } else { -1.0 };
+            0.5 * ((v1 + v2) + sign * beta * (v1 - v2))
+        };
+        set_parameter(&mut child, &range.name, snap(range, v));
     }
     child
 }
 
+/// Polynomial mutation (η=20) — 변수당 `mutation_rate` 확률(0 이하면 1/n).
+/// 작은 변화는 자주, 큰 변화는 가끔 일어난다 (이전 균등 섭동은 기본값 0.5에서
+/// 범위 ±50% — 사실상 무작위 재추출이라 후반 미세조정이 불가능했다).
+/// step 반올림으로 제자리에 돌아오면 한 칸 옮겨 결과가 같은 "헛변이"를 줄인다.
 fn mutate(
     params: &mut TradingParameters,
     ranges: &[ParameterRange],
     mutation_rate: f64,
     rng: &mut impl Rng,
 ) {
+    const ETA: f64 = 20.0;
+    let prob = if mutation_rate > 0.0 { mutation_rate } else { 1.0 / ranges.len().max(1) as f64 };
     for range in ranges {
-        if rng.gen::<f64>() < 0.2 {
-            // 20% chance per param
-            let current = get_parameter(params, &range.name);
-            let delta = (range.max - range.min) * mutation_rate;
-            let perturbation = (rng.gen::<f64>() * 2.0 - 1.0) * delta;
-            let new_val = (current + perturbation).clamp(range.min, range.max);
-            set_parameter(params, &range.name, new_val);
+        let width = range.max - range.min;
+        if width <= 0.0 || rng.gen::<f64>() >= prob {
+            continue;
         }
+        let x = get_parameter(params, &range.name);
+        let u: f64 = rng.gen();
+        let mpow = 1.0 / (ETA + 1.0);
+        let dq = if u < 0.5 {
+            let xy = 1.0 - ((x - range.min) / width).clamp(0.0, 1.0);
+            (2.0 * u + (1.0 - 2.0 * u) * xy.powf(ETA + 1.0)).powf(mpow) - 1.0
+        } else {
+            let xy = 1.0 - ((range.max - x) / width).clamp(0.0, 1.0);
+            1.0 - (2.0 * (1.0 - u) + 2.0 * (u - 0.5) * xy.powf(ETA + 1.0)).powf(mpow)
+        };
+        let mut v = snap(range, x + dq * width);
+        if v == x && range.step > 0.0 {
+            v = snap(range, x + dq.signum() * range.step);
+        }
+        set_parameter(params, &range.name, v);
     }
+}
+
+/// 모든 파라미터를 범위 폭의 ±`scale` 이내로 동시에 섭동 — 강건성 평가용.
+/// 주변만 살짝 바꿔도 수익이 무너지는 "뾰족한 봉우리" 해를 가려낸다.
+pub fn perturb(
+    params: &TradingParameters,
+    ranges: &[ParameterRange],
+    scale: f64,
+    rng: &mut impl Rng,
+) -> TradingParameters {
+    let mut p = params.clone();
+    for range in ranges {
+        let delta = (range.max - range.min) * scale;
+        let v = get_parameter(params, &range.name) + (rng.gen::<f64>() * 2.0 - 1.0) * delta;
+        set_parameter(&mut p, &range.name, snap(range, v));
+    }
+    p
+}
+
+/// 데이터 기간(일). 월 환산 수익률·OOS 거래 수 제약 환산에 사용.
+fn span_days(data: &[MarketData]) -> f64 {
+    match (data.first(), data.last()) {
+        (Some(a), Some(b)) => {
+            ((b.candle.timestamp - a.candle.timestamp).num_seconds() as f64 / 86400.0).max(1.0)
+        }
+        _ => 1.0,
+    }
+}
+
+/// 기간 total return(%)을 30.44일 기준 월 복리 수익률(%)로 환산 — 길이가 다른
+/// IS/OOS 구간을 같은 잣대로 비교하기 위함.
+fn monthly_return(total_return_pct: f64, days: f64) -> f64 {
+    let base = 1.0 + total_return_pct / 100.0;
+    if base <= 0.0 {
+        return -100.0;
+    }
+    (base.powf(30.44 / days) - 1.0) * 100.0
+}
+
+/// 월(UTC) 블록별 수익률(%) — 그 달에 청산된 거래의 순수익(왕복 수수료 차감) 복리.
+/// 거래가 없는 달은 0%로 포함해 "쉬는 달"도 분포에 반영한다. 시뮬레이션 1회
+/// 결과만 재집계하므로 추가 백테스트 비용이 없다.
+fn monthly_block_returns(data: &[MarketData], result: &SimulationResult, fee: f64) -> Vec<f64> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    let month_of = |i: usize| {
+        let t = data[i.min(data.len() - 1)].candle.timestamp;
+        t.year() * 12 + t.month() as i32
+    };
+    let start = month_of(0);
+    let mut growth = vec![1.0_f64; (month_of(data.len() - 1) - start + 1) as usize];
+    for t in &result.trades {
+        growth[(month_of(t.sell_index) - start) as usize] *= t.growth(fee);
+    }
+    growth.into_iter().map(|g| (g - 1.0) * 100.0).collect()
+}
+
+/// 정렬된 배열의 분위수 (nearest-rank).
+fn quantile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    sorted[((sorted.len() - 1) as f64 * q).round() as usize]
 }
 
 /// Map objective key to a maximize-always value (invert minimization ones so
 /// NSGA-II domination can stay uniform — larger is better for every entry).
-fn objective_value(name: &str, result: &SimulationResult) -> f64 {
+/// Reads from the metrics map `evaluate` fills in, so any new metric key
+/// (e.g. the `oos_*` pair) becomes selectable as an objective for free.
+fn objective_value(name: &str, metrics: &HashMap<String, f64>) -> f64 {
+    let raw = metrics.get(name).copied().unwrap_or(0.0);
     match name {
-        "total_return" => result.total_return,
-        "win_rate" => result.win_rate,
-        "profit_factor" => {
-            if result.profit_factor.is_finite() {
-                result.profit_factor
-            } else {
-                0.0
-            }
-        }
-        "total_trades" => result.total_trades as f64,
-        "sharpe_ratio" => result.sharpe_ratio,
-        "sortino_ratio" => result.sortino_ratio,
         // Minimization objectives: negate so "higher = better" holds uniformly.
-        "max_drawdown" => -result.max_drawdown,
-        _ => 0.0,
+        "max_drawdown" | "oos_max_drawdown" => -raw,
+        _ => raw,
     }
+}
+
+/// Flatten a SimulationResult into the metrics map under an optional key
+/// prefix (`""` for in-sample, `"oos_"` for the out-of-sample window).
+/// Non-finite values are clamped to 0.0 — NaN would poison the dominance
+/// comparisons, which use `partial_cmp`.
+fn insert_metrics(metrics: &mut HashMap<String, f64>, prefix: &str, result: &SimulationResult) {
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    metrics.insert(format!("{prefix}total_return"), finite(result.total_return));
+    metrics.insert(format!("{prefix}win_rate"), finite(result.win_rate));
+    metrics.insert(format!("{prefix}profit_factor"), finite(result.profit_factor));
+    metrics.insert(format!("{prefix}total_trades"), result.total_trades as f64);
+    metrics.insert(format!("{prefix}sharpe_ratio"), finite(result.sharpe_ratio));
+    metrics.insert(format!("{prefix}sortino_ratio"), finite(result.sortino_ratio));
+    // Stored as raw (positive) — only the dominance math negates it.
+    metrics.insert(format!("{prefix}max_drawdown"), finite(result.max_drawdown));
+}
+
+/// Evaluate one individual. `oos_data` is the out-of-sample window: when
+/// present a second simulation runs against it and its metrics land under
+/// the `oos_` prefix, making `oos_return` / `oos_win_rate` selectable as
+/// NSGA-II objectives. `None` keeps the original single-simulation cost.
+/// 평가 구간: `data[from..]`이 성과를 매기는 구간이고 `data[..from]`은 지표 워밍업이다.
+/// 워밍업이 없으면 이동평균(최대 200일) 같은 느린 지표가 구간 앞부분에서 계산되지 않아,
+/// 짧은 OOS(예: 6개월)에서는 느린 파라미터가 사실상 거래할 수 없었다(2026-10-27 발견).
+#[derive(Debug, Clone, Copy)]
+pub struct Window<'a> {
+    pub data: &'a [MarketData],
+    pub from: usize,
+}
+
+impl<'a> Window<'a> {
+    /// 워밍업 없는 구간 (기존 동작)
+    pub fn full(data: &'a [MarketData]) -> Self {
+        Self { data, from: 0 }
+    }
+}
+
+/// 워밍업을 포함해 시뮬레이션한 뒤 평가 구간만의 성과를 돌려준다 (결과, 평가에 쓴 데이터 조각).
+/// 거래 기록으로 봉별 보유 상태를 복원해 `[from-1..]`부터 다시 회계한다 — 평가 구간 시작 시점에
+/// 이미 보유 중이면 직전 종가에 보유한 상태로 시작한다.
+pub fn simulate_window<'a>(strategy: &dyn Strategy, w: Window<'a>, params: &TradingParameters) -> (SimulationResult, &'a [MarketData]) {
+    let full = strategy.run_simulation(w.data, params);
+    if w.from == 0 || w.from >= w.data.len() {
+        return (full, w.data);
+    }
+    use crate::strategies::trend_band_v8::{result_from_signed, signed_positions_from_trades, ShortTerms};
+    let pos = signed_positions_from_trades(w.data.len(), &full);
+    let s = w.from - 1;
+    let fee = params.v3_fee_rate.max(params.v31_fee_rate);
+    let slice = &w.data[s..];
+    (result_from_signed(slice, &pos[s..], fee, ShortTerms::of(params), "eval", "eval"), slice)
+}
+
+/// 수수료에 슬리피지(편도)를 더한 평가용 파라미터. 저장되는 해의 수수료 값은 바꾸지 않는다.
+pub fn with_slippage(params: &TradingParameters, slippage: f64) -> TradingParameters {
+    let mut p = params.clone();
+    p.v3_fee_rate += slippage;
+    p.v31_fee_rate += slippage;
+    p
 }
 
 fn evaluate(
     individual: &mut Individual,
-    data: &[MarketData],
+    is_w: Window,
+    oos_w: Option<Window>,
     strategy: &dyn Strategy,
     config: &OptimizerConfig,
 ) {
-    let result: SimulationResult = strategy.run_simulation(data, &individual.parameters);
+    let costed = with_slippage(&individual.parameters, config.slippage);
+    let (result, data) = simulate_window(strategy, is_w, &costed);
 
     // Full metrics map — always populated so the UI can render every
     // objective column regardless of which were selected for NSGA-II.
+    insert_metrics(&mut individual.metrics, "", &result);
+
+    // 월별 블록 분포 — "특정 달 하나에 대박을 맞춘 해"를 불리하게 만드는 균형 목적함수.
+    // V3.1/V6는 v31_fee_rate를 쓰지만 둘 다 FIXED_PARAMS라 기본값(0.05%)이 같다.
+    let mut months = monthly_block_returns(data, &result, costed.v3_fee_rate);
+    months.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let positive = months.iter().filter(|r| **r > 0.0).count() as f64;
+    individual.metrics.insert("monthly_p25".into(), quantile(&months, 0.25));
+    individual.metrics.insert("monthly_median".into(), quantile(&months, 0.5));
     individual
         .metrics
-        .insert("total_return".into(), result.total_return);
-    individual
-        .metrics
-        .insert("win_rate".into(), result.win_rate);
-    individual.metrics.insert(
-        "profit_factor".into(),
-        if result.profit_factor.is_finite() {
-            result.profit_factor
-        } else {
-            0.0
-        },
-    );
-    individual
-        .metrics
-        .insert("total_trades".into(), result.total_trades as f64);
-    individual
-        .metrics
-        .insert("sharpe_ratio".into(), result.sharpe_ratio);
-    individual
-        .metrics
-        .insert("sortino_ratio".into(), result.sortino_ratio);
-    // Stored as raw (positive) — the UI only negates inside dominance math.
-    individual
-        .metrics
-        .insert("max_drawdown".into(), result.max_drawdown);
+        .insert("monthly_positive".into(), positive / months.len().max(1) as f64 * 100.0);
+
+    // Constraint violation (non-negative). Deb's constrained dominance uses
+    // this to treat feasible solutions as strictly better than infeasible.
+    let mut violation = 0.0;
+
+    if let Some(ow) = oos_w {
+        let (oos_result, oos) = simulate_window(strategy, ow, &costed);
+        insert_metrics(&mut individual.metrics, "oos_", &oos_result);
+        // `oos_return` is the key the UI exposes — shorter than the
+        // prefixed `oos_total_return`, which stays available in the blob.
+        let v = individual.metrics["oos_total_return"];
+        individual.metrics.insert("oos_return".into(), v);
+
+        // 두 구간 중 약한 쪽의 월 환산 수익 — 이것을 키우면 양쪽이 함께 올라간다.
+        let (is_days, oos_days) = (span_days(data), span_days(oos));
+        let is_m = monthly_return(individual.metrics["total_return"], is_days);
+        let oos_m = monthly_return(individual.metrics["oos_total_return"], oos_days);
+        individual.metrics.insert("oos_min_monthly".into(), is_m.min(oos_m));
+
+        // OOS에도 min_trades 적용 (구간 길이 비례 환산). 없으면 OOS 1~2건의
+        // 우연한 대박이 그대로 우수 해가 되어 노이즈를 최적화하게 된다.
+        let oos_min_trades = (config.min_trades as f64 * oos_days / is_days).ceil() as usize;
+        if oos_result.total_trades < oos_min_trades {
+            violation += (oos_min_trades - oos_result.total_trades) as f64 / oos_min_trades as f64;
+        }
+        // min_return / min_win_rate도 OOS에 동일 값으로 적용. 기본 min_return 0%는
+        // "손실 금지"라 구간 길이와 무관하게 의미가 같다. 없으면 IS만 넘기면
+        // OOS가 음수여도 feasible로 취급됐다.
+        if oos_result.total_return < config.min_return {
+            violation += (config.min_return - oos_result.total_return) / 100.0;
+        }
+        if oos_result.win_rate < config.min_win_rate {
+            violation += (config.min_win_rate - oos_result.win_rate) / 100.0;
+        }
+    }
 
     // Objectives — respect the user-selected list; fall back to the default
     // 2-tuple (return, win_rate) when none are configured.
@@ -540,21 +863,20 @@ fn evaluate(
         individual.objectives = config
             .objectives
             .iter()
-            .map(|n| objective_value(n, &result))
+            .map(|n| objective_value(n, &individual.metrics))
             .collect();
     }
 
-    // Constraint violation (non-negative). Deb's constrained dominance uses
-    // this to treat feasible solutions as strictly better than infeasible.
-    let mut violation = 0.0;
+    // 위반량은 항목별로 정규화해 합산 (거래 수는 기준 대비 비율, %값은 /100).
+    // 이전에는 "거래 20건 부족"(20)이 "승률 5%p 부족"(5)보다 4배 무겁게 취급됐다.
     if result.win_rate < config.min_win_rate {
-        violation += config.min_win_rate - result.win_rate;
+        violation += (config.min_win_rate - result.win_rate) / 100.0;
     }
     if result.total_trades < config.min_trades {
-        violation += (config.min_trades - result.total_trades) as f64;
+        violation += (config.min_trades - result.total_trades) as f64 / config.min_trades as f64;
     }
     if result.total_return < config.min_return {
-        violation += config.min_return - result.total_return;
+        violation += (config.min_return - result.total_return) / 100.0;
     }
     individual.constraint_violation = violation;
 }
@@ -571,10 +893,14 @@ impl Nsga2Optimizer {
         strategy: &dyn Strategy,
         callback: Option<&dyn Fn(&GenerationResult)>,
     ) -> Vec<Individual> {
-        self.run_advanced(data, strategy, None, 0, None, callback)
+        self.run_advanced(data, None, strategy, None, 0, None, callback)
     }
 
     /// Full-featured run:
+    ///   * `oos_data` — optional out-of-sample window; when present every
+    ///     individual is simulated twice so `oos_*` metrics/objectives exist.
+    ///     Doubles evaluation cost, so callers pass `None` unless an `oos_`
+    ///     objective was actually selected.
     ///   * `seed_population` — optional warm start (Continue); when absent
     ///     a random population of `config.population_size` is created.
     ///   * `start_generation` — generation index to start from (for progress
@@ -588,13 +914,29 @@ impl Nsga2Optimizer {
     pub fn run_advanced(
         &self,
         data: &[MarketData],
+        oos_data: Option<&[MarketData]>,
         strategy: &dyn Strategy,
         seed_population: Option<Vec<Individual>>,
         start_generation: usize,
         cancel_token: Option<Arc<AtomicBool>>,
         callback: Option<&dyn Fn(&GenerationResult)>,
     ) -> Vec<Individual> {
-        let ranges = strategy.parameter_ranges();
+        self.run_windows(Window::full(data), oos_data.map(Window::full), strategy, seed_population, start_generation, cancel_token, callback)
+    }
+
+    /// `run_advanced`와 같고, IS·OOS 구간에 지표 워밍업을 붙일 수 있다 (`Window::from`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_windows(
+        &self,
+        is_w: Window,
+        oos_w: Option<Window>,
+        strategy: &dyn Strategy,
+        seed_population: Option<Vec<Individual>>,
+        start_generation: usize,
+        cancel_token: Option<Arc<AtomicBool>>,
+        callback: Option<&dyn Fn(&GenerationResult)>,
+    ) -> Vec<Individual> {
+        let ranges = optimizable_ranges_for(strategy, self.config.allow_short);
         let pop_size = self.config.population_size;
         let generations = self.config.generations;
         let total_generations = start_generation + generations;
@@ -606,41 +948,43 @@ impl Nsga2Optimizer {
                 .unwrap_or(false)
         };
 
-        // 1. Initial population — seed if provided, else random + evaluate
-        let mut population: Vec<Individual> = if let Some(mut seed) = seed_population {
-            // Pad or truncate to pop_size
-            let mut rng = rand::thread_rng();
-            while seed.len() < pop_size {
-                let mut params = TradingParameters::default();
-                for range in &ranges {
-                    let val = rng.gen::<f64>() * (range.max - range.min) + range.min;
-                    set_parameter(&mut params, &range.name, val);
-                }
-                seed.push(Individual::new(params));
+        let mut rng = rand::thread_rng();
+
+        // 1. Initial population — Continue면 이전 인구, 아니면 기본값 주변 시드 + 무작위.
+        let mut population: Vec<Individual> = seed_population.unwrap_or_default();
+        population.truncate(pop_size);
+        if population.is_empty() {
+            // 10%는 기본값(레거시 튜닝값) 주변. 완전 무작위만으로는 1세대 front가
+            // 3~14개뿐이라 초반 수렴이 느렸다. 첫 개체는 기본값 그 자체(scale 0).
+            let defaults = TradingParameters::default();
+            for k in 0..(pop_size / 10).max(1).min(pop_size) {
+                let scale = if k == 0 { 0.0 } else { 0.1 };
+                population.push(Individual::new(perturb(&defaults, &ranges, scale, &mut rng)));
             }
-            seed.truncate(pop_size);
-            // Re-evaluate seeded individuals — they may have been evaluated
-            // against a different market window and their objectives could
-            // be stale. This is cheap compared to generations×pop_size.
-            seed.par_iter_mut()
-                .for_each(|ind| evaluate(ind, data, strategy, &self.config));
-            seed
-        } else {
-            let mut rng = rand::thread_rng();
-            let mut pop: Vec<Individual> = (0..pop_size)
-                .map(|_| {
-                    let mut params = TradingParameters::default();
-                    for range in &ranges {
-                        let val = rng.gen::<f64>() * (range.max - range.min) + range.min;
-                        set_parameter(&mut params, &range.name, val);
-                    }
-                    Individual::new(params)
-                })
-                .collect();
-            pop.par_iter_mut()
-                .for_each(|ind| evaluate(ind, data, strategy, &self.config));
-            pop
-        };
+        }
+        while population.len() < pop_size {
+            let mut params = TradingParameters::default();
+            for range in &ranges {
+                set_parameter(&mut params, &range.name, random_value(range, &mut rng));
+            }
+            population.push(Individual::new(params));
+        }
+        // 고정 범위(숏 스위치 등)는 Continue 시드에도 이번 설정을 적용한다.
+        for range in ranges.iter().filter(|r| r.min == r.max) {
+            for ind in population.iter_mut() {
+                set_parameter(&mut ind.parameters, &range.name, range.min);
+            }
+        }
+        // Continue 시드도 재평가 — 다른 구간에서 평가됐을 수 있다.
+        population
+            .par_iter_mut()
+            .for_each(|ind| evaluate(ind, is_w, oos_w, strategy, &self.config));
+        // 첫 토너먼트 전에 rank/crowding을 채운다 (안 하면 전부 0이라 1세대 부모 선택이 무작위).
+        rank_and_crowd(&mut population);
+
+        // 조기 종료 상태: front의 목적함수별 최고값과 정체 세대 수.
+        let mut best: Vec<f64> = Vec::new();
+        let mut stall = 0usize;
 
         for gen in start_generation..total_generations {
             if cancelled() {
@@ -649,80 +993,75 @@ impl Nsga2Optimizer {
 
             // Build offspring — crossover/mutation done sequentially (uses rng
             // state) but evaluation is parallel.
-            let offspring_params: Vec<TradingParameters> = {
-                let mut rng = rand::thread_rng();
-                (0..pop_size)
-                    .map(|_| {
-                        let p1_idx = tournament_select(&population, &mut rng);
-                        let p2_idx = tournament_select(&population, &mut rng);
-                        let mut child = if rng.gen::<f64>() < self.config.crossover_rate {
-                            crossover(
-                                &population[p1_idx].parameters,
-                                &population[p2_idx].parameters,
-                                &ranges,
-                                &mut rng,
-                            )
-                        } else {
-                            population[p1_idx].parameters.clone()
-                        };
-                        mutate(&mut child, &ranges, self.config.mutation_rate, &mut rng);
-                        child
-                    })
-                    .collect()
-            };
-            let mut offspring: Vec<Individual> = offspring_params
+            let offspring_params: Vec<TradingParameters> = (0..pop_size)
+                .map(|_| {
+                    let p1_idx = tournament_select(&population, &mut rng);
+                    let p2_idx = tournament_select(&population, &mut rng);
+                    let mut child = if rng.gen::<f64>() < self.config.crossover_rate {
+                        crossover(
+                            &population[p1_idx].parameters,
+                            &population[p2_idx].parameters,
+                            &ranges,
+                            &mut rng,
+                        )
+                    } else {
+                        population[p1_idx].parameters.clone()
+                    };
+                    mutate(&mut child, &ranges, self.config.mutation_rate, &mut rng);
+                    child
+                })
+                .collect();
+            let offspring: Vec<Individual> = offspring_params
                 .into_par_iter()
                 .map(|params| {
                     let mut ind = Individual::new(params);
-                    evaluate(&mut ind, data, strategy, &self.config);
+                    evaluate(&mut ind, is_w, oos_w, strategy, &self.config);
                     ind
                 })
                 .collect();
 
-            // Combine, non-dominated sort, crowding distance
-            let mut combined: Vec<Individual> =
-                population.into_iter().chain(offspring.drain(..)).collect();
-            let fronts = fast_non_dominated_sort(&combined);
-            let num_objectives = if combined.is_empty() {
-                2
-            } else {
-                combined[0].objectives.len()
-            };
-            for (rank, front) in fronts.iter().enumerate() {
-                for &idx in front {
-                    combined[idx].rank = rank;
-                }
-                calculate_crowding_distance(&mut combined, front, num_objectives);
-            }
+            // Combine → 결과 중복 분리 → non-dominated sort + crowding (고유 해만)
+            let combined: Vec<Individual> = population.into_iter().chain(offspring).collect();
+            let (mut unique, dups) = split_duplicates(combined);
+            let fronts = rank_and_crowd(&mut unique);
 
             // Environmental selection
             let mut next_pop: Vec<Individual> = Vec::with_capacity(pop_size);
             for front in &fronts {
                 if next_pop.len() + front.len() <= pop_size {
                     for &idx in front {
-                        next_pop.push(combined[idx].clone());
+                        next_pop.push(unique[idx].clone());
                     }
                 } else {
                     let mut sorted_front: Vec<usize> = front.clone();
                     sorted_front.sort_by(|&a, &b| {
-                        combined[b]
+                        unique[b]
                             .crowding_distance
-                            .partial_cmp(&combined[a].crowding_distance)
+                            .partial_cmp(&unique[a].crowding_distance)
                             .unwrap_or(std::cmp::Ordering::Equal)
                     });
                     let remaining = pop_size - next_pop.len();
                     for &idx in sorted_front.iter().take(remaining) {
-                        next_pop.push(combined[idx].clone());
+                        next_pop.push(unique[idx].clone());
                     }
                     break;
                 }
             }
+            // 고유 해가 모자랄 때만 복제로 채운다 — 최하위 rank로 둬 부모로 덜 뽑히고
+            // front(rank 0)에도 나타나지 않게.
+            let remaining = pop_size - next_pop.len();
+            for mut d in dups.into_iter().take(remaining) {
+                d.rank = fronts.len();
+                d.crowding_distance = 0.0;
+                next_pop.push(d);
+            }
             population = next_pop;
+
+            let pareto: Vec<Individual> =
+                population.iter().filter(|i| i.rank == 0).cloned().collect();
 
             // Per-generation callback — emit Pareto front + best metrics
             if let Some(cb) = callback {
-                let pareto: Vec<Individual> =
-                    population.iter().filter(|i| i.rank == 0).cloned().collect();
                 let best_return = pareto
                     .iter()
                     .map(|i| i.objectives.first().copied().unwrap_or(f64::NEG_INFINITY))
@@ -738,12 +1077,62 @@ impl Nsga2Optimizer {
                     best_win_rate,
                     front_size: pareto.len(),
                     front: &pareto,
+                    population: &population,
                 });
+            }
+
+            // 조기 종료: front의 목적함수별 최고값이 `patience` 세대 동안 하나도 오르지
+            // 않으면 중단. 경계 해는 crowding ∞로 항상 살아남아 최고값은 단조 증가한다.
+            if self.config.patience > 0 {
+                let m = pareto.first().map(|i| i.objectives.len()).unwrap_or(0);
+                let cur: Vec<f64> = (0..m)
+                    .map(|k| pareto.iter().map(|i| i.objectives[k]).fold(f64::NEG_INFINITY, f64::max))
+                    .collect();
+                let improved = best.len() != cur.len()
+                    || cur.iter().zip(&best).any(|(c, b)| *c > b + 1e-9 * b.abs().max(1.0));
+                if improved {
+                    best = cur;
+                    stall = 0;
+                } else {
+                    stall += 1;
+                    if stall >= self.config.patience {
+                        break;
+                    }
+                }
             }
         }
 
         population
     }
+}
+
+/// fast non-dominated sort + crowding을 개체에 기록하고 front 목록을 돌려준다.
+fn rank_and_crowd(pop: &mut [Individual]) -> Vec<Vec<usize>> {
+    let fronts = fast_non_dominated_sort(pop);
+    let m = pop.first().map(|i| i.objectives.len()).unwrap_or(0);
+    for (rank, front) in fronts.iter().enumerate() {
+        for &idx in front {
+            pop[idx].rank = rank;
+        }
+        calculate_crowding_distance(pop, front, m);
+    }
+    fronts
+}
+
+/// 목적함수·제약 위반이 완전히 같은 개체(결과 복제)를 분리 → (고유, 복제).
+/// 임계값 전략은 파라미터가 달라도 같은 거래를 내는 경우가 많아, 그대로 두면
+/// 인구의 30~66%가 복제로 채워졌다 (2026-10 run 111 실측).
+fn split_duplicates(pop: Vec<Individual>) -> (Vec<Individual>, Vec<Individual>) {
+    let mut seen: HashSet<Vec<u64>> = HashSet::new();
+    pop.into_iter().partition(|ind| {
+        let key: Vec<u64> = ind
+            .objectives
+            .iter()
+            .chain(std::iter::once(&ind.constraint_violation))
+            .map(|v| v.to_bits())
+            .collect();
+        seen.insert(key)
+    })
 }
 
 #[cfg(test)]
@@ -865,6 +1254,117 @@ mod tests {
 
         set_parameter(&mut params, "v6_atr_stop_mult", 2.75);
         assert!((get_parameter(&params, "v6_atr_stop_mult") - 2.75).abs() < 1e-10);
+    }
+
+    #[test]
+    fn snap_rounds_to_step_grid_and_clamps() {
+        let r = ParameterRange { name: "x".into(), min: 0.9, max: 1.1, step: 0.005 };
+        assert_eq!(snap(&r, 0.98731), 0.985);
+        assert_eq!(snap(&r, 2.0), 1.1);
+        assert_eq!(snap(&r, 0.0), 0.9);
+    }
+
+    #[test]
+    fn fee_is_never_optimized() {
+        let reg = crate::strategies::StrategyRegistry::new();
+        for key in ["V3", "V3.1", "V5", "V5.1", "V6"] {
+            let names: Vec<String> =
+                optimizable_ranges(reg.get(key).unwrap()).into_iter().map(|r| r.name).collect();
+            assert!(!names.iter().any(|n| n.ends_with("fee_rate")), "{key} optimizes fee");
+        }
+    }
+
+    #[test]
+    fn quantile_nearest_rank() {
+        let v = [-3.0, -1.0, 0.0, 2.0, 5.0];
+        assert_eq!(quantile(&v, 0.25), -1.0);
+        assert_eq!(quantile(&v, 0.5), 0.0);
+        assert_eq!(quantile(&[], 0.5), 0.0);
+    }
+
+    #[test]
+    fn monthly_return_normalizes_window_length() {
+        // 60일 +21% ≈ 월 +10%
+        assert!((monthly_return(21.0, 60.88) - 10.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn slippage_lowers_evaluated_return_but_keeps_saved_fee() {
+        use crate::models::market::{Candle, IndicatorSet};
+        // 잦은 매매가 나오는 톱니 가격 — 비용이 클수록 수익이 낮아야 한다
+        let data: Vec<MarketData> = (0..60 * 24)
+            .map(|i| {
+                let p = 100.0 + (i % 48) as f64 * 0.2 + i as f64 * 0.002;
+                MarketData {
+                    candle: Candle { timestamp: chrono::DateTime::from_timestamp(1_600_000_000 + i as i64 * 3600, 0).unwrap(), open: p, high: p, low: p, close: p, volume: 1.0 },
+                    indicators: IndicatorSet::default(),
+                }
+            })
+            .collect();
+        let s = crate::strategies::trend_band_v8::TrendBandV8Strategy::new();
+        let params = TradingParameters { v8_sma_days: 1.0, v8_band: 0.0, ..Default::default() };
+        let eval = |slippage: f64| {
+            let mut ind = Individual::new(params.clone());
+            let cfg = OptimizerConfig { objectives: vec!["total_return".into()], slippage, ..Default::default() };
+            evaluate(&mut ind, Window::full(&data), None, &s, &cfg);
+            (ind.metrics["total_return"], ind.parameters.v3_fee_rate)
+        };
+        let (r0, f0) = eval(0.0);
+        let (r1, f1) = eval(0.001);
+        assert!(r1 < r0, "슬리피지 반영 시 수익 감소: {r0} → {r1}");
+        assert_eq!(f0, f1, "저장되는 수수료는 그대로");
+    }
+
+    #[test]
+    fn warmup_window_lets_slow_indicators_trade_from_window_start() {
+        use crate::models::market::{Candle, IndicatorSet};
+        // 120일 상승 → 30일 평가 구간. SMA 100일은 워밍업 없이 30일 구간에서는 계산조차 안 된다.
+        let data: Vec<MarketData> = (0..150 * 24)
+            .map(|i| {
+                let p = 100.0 + i as f64 * 0.01;
+                MarketData {
+                    candle: Candle { timestamp: chrono::DateTime::from_timestamp(1_600_000_000 + i as i64 * 3600, 0).unwrap(), open: p, high: p, low: p, close: p, volume: 1.0 },
+                    indicators: IndicatorSet::default(),
+                }
+            })
+            .collect();
+        let s = crate::strategies::trend_band_v8::TrendBandV8Strategy::new();
+        let p = TradingParameters { v8_sma_days: 100.0, v8_band: 0.01, ..Default::default() };
+        let from = 120 * 24;
+        let (no_warm, _) = simulate_window(&s, Window::full(&data[from..]), &p);
+        let (warm, slice) = simulate_window(&s, Window { data: &data, from }, &p);
+        assert_eq!(no_warm.last_position, 0, "워밍업 없으면 SMA 100일 미계산 → 미보유");
+        assert_eq!(warm.last_position, 1, "워밍업 있으면 구간 시작부터 보유");
+        assert!(warm.total_return > 0.0);
+        assert_eq!(slice.len(), data.len() - from + 1);
+        // from = 0이면 기존 결과와 완전히 같다
+        let (a, _) = simulate_window(&s, Window::full(&data), &p);
+        assert_eq!(a.total_return, s.run_simulation(&data, &p).total_return);
+    }
+
+    #[test]
+    fn split_duplicates_keeps_one_per_objective_vector() {
+        let ind = |o: Vec<f64>| Individual { objectives: o, ..Individual::new(TradingParameters::default()) };
+        let (unique, dups) =
+            split_duplicates(vec![ind(vec![1.0, 2.0]), ind(vec![1.0, 2.0]), ind(vec![3.0, 0.0])]);
+        assert_eq!(unique.len(), 2);
+        assert_eq!(dups.len(), 1);
+    }
+
+    #[test]
+    fn polynomial_mutation_stays_on_grid_and_moves() {
+        let ranges = vec![ParameterRange { name: "v3_buy_decay_lo".into(), min: 0.01, max: 0.5, step: 0.005 }];
+        let mut rng = rand::thread_rng();
+        let start = TradingParameters::default();
+        for _ in 0..200 {
+            let mut p = start.clone();
+            mutate(&mut p, &ranges, 1.0, &mut rng);
+            let v = p.v3_buy_decay_lo;
+            assert!((0.01..=0.5).contains(&v));
+            assert_ne!(v, start.v3_buy_decay_lo, "헛변이 없이 최소 한 칸은 이동");
+            let k = (v - 0.01) / 0.005;
+            assert!((k - k.round()).abs() < 1e-6, "step 그리드 위: {v}");
+        }
     }
 
     #[test]

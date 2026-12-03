@@ -253,10 +253,12 @@ pub async fn execute_cycle(
     let current_price = client.get_current_price(market).await
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
     let currency = market.split('-').nth(1).unwrap_or("BTC");
-    let coin_balance = client.get_balance(currency).await
+    // Single /v1/accounts fetch → read both balances (was 2 calls), easing the
+    // exchange rate-limit (429) that surfaces as an opaque decode error.
+    let balances = client.get_all_balances().await
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
-    let krw_balance = client.get_balance("KRW").await
-        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
+    let coin_balance = crate::api::upbit::UpbitClient::balance_of(&balances, currency);
+    let krw_balance = crate::api::upbit::UpbitClient::balance_of(&balances, "KRW");
 
     // 2. Position reconciliation
     let db_pos = {

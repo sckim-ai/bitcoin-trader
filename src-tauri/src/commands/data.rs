@@ -106,15 +106,19 @@ pub fn get_data_range(
 pub fn get_market_data(
     market: String,
     timeframe: String,
+    // 이 시각(ISO-8601) 이후만 읽는다. 생략하면 전체 이력. 지표는 읽은 구간으로만 계산하므로
+    // 앞쪽 봉의 지표가 필요하면 호출하는 쪽이 여유 구간을 더 얹어 요청한다.
+    since: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<MarketData>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     if timeframe == "hour" {
-        return crate::core::day_psy_store::load_market_data(&conn, &market, None, None)
+        return crate::core::day_psy_store::load_market_data(&conn, &market, since.as_deref(), None)
             .map_err(|e| e.to_string());
     }
     let candles =
-        csv_import::load_candles(&conn, &market, &timeframe, None).map_err(|e| e.to_string())?;
+        csv_import::load_candles_range(&conn, &market, &timeframe, None, since.as_deref(), None)
+            .map_err(|e| e.to_string())?;
     let indicator_sets = indicators::calculate_all(&candles);
     Ok(candles
         .into_iter()

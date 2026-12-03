@@ -1,8 +1,16 @@
 pub mod enhanced_adaptive;
+pub mod combined_v58;
+pub mod enhanced_adaptive_v51;
 pub mod hybrid_adaptive_v6;
 pub mod predictive_v7;
 pub mod regime_adaptive;
 pub mod regime_adaptive_v31;
+pub mod trend_band_v8;
+pub mod trend_btc_v9;
+pub mod trend_bollinger;
+pub mod trend_multi_sma;
+pub mod trend_bbvol;
+pub mod ml_signal;
 
 use crate::core::signals::{PositionState, TradingSignal};
 use crate::models::config::ParameterRange;
@@ -38,8 +46,18 @@ impl StrategyRegistry {
             Box::new(regime_adaptive_v31::RegimeAdaptiveV31Strategy),
         );
         registry.register("V5", Box::new(enhanced_adaptive::EnhancedAdaptiveStrategy));
+        registry.register(
+            "V5.1",
+            Box::new(enhanced_adaptive_v51::EnhancedAdaptiveV51Strategy::v51()),
+        );
         registry.register("V6", Box::new(hybrid_adaptive_v6::HybridAdaptiveV6Strategy));
         registry.register("V7", Box::new(predictive_v7::PredictiveV7Strategy));
+        registry.register("V8", Box::new(trend_band_v8::TrendBandV8Strategy::new()));
+        registry.register("V9", Box::new(trend_btc_v9::TrendBtcV9Strategy::optimized()));
+        registry.register("V9-BB", Box::new(trend_bollinger::TrendBollingerStrategy));
+        registry.register("V13-Vote", Box::new(trend_multi_sma::TrendMultiSmaVoteStrategy));
+        registry.register("V14", Box::new(trend_bbvol::TrendBbVolStrategy));
+        registry.register("V15-ML", Box::new(ml_signal::MlSignalStrategy));
         registry
     }
 

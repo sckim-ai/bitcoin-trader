@@ -1,3 +1,9 @@
+// `cargo test`의 lib 단위 테스트 실행 파일에도 Windows 앱 manifest 리소스를 링크한다
+// (없으면 STATUS_ENTRYPOINT_NOT_FOUND로 즉시 종료). 자세한 배경은 build.rs 참고.
+#[cfg(all(test, windows, feature = "tauri-app"))]
+#[link(name = "resource", kind = "static", modifiers = "+whole-archive")]
+extern "C" {}
+
 pub mod models;
 pub mod core;
 pub mod db;
@@ -16,7 +22,7 @@ pub mod commands;
 
 #[cfg(feature = "tauri-app")]
 mod app {
-    use crate::commands::{auth, data, simulation, optimization, trading, migration, notification, live_trading, upbit_keys, upbit_accounts, history};
+    use crate::commands::{auth, data, simulation, optimization, trading, migration, notification, live_trading, upbit_keys, upbit_accounts, history, walkforward};
     use crate::db::schema;
     use crate::state::AppState;
     use crate::strategies::StrategyRegistry;
@@ -26,6 +32,16 @@ mod app {
     pub fn run() {
         let db_path = dirs_db_path();
         let conn = schema::initialize(&db_path).expect("Failed to initialize database");
+        // 앱 시작 시점에 진행 중인 최적화는 없다 — 이전 프로세스가 재시작·종료로 끊은
+        // run이 영원히 'running'(삭제 불가)으로 남지 않게 정리한다.
+        let _ = conn.execute(
+            "UPDATE optimization_runs SET status = 'interrupted' WHERE status = 'running'",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE walkforward_runs SET status = 'interrupted' WHERE status = 'running'",
+            [],
+        );
 
         // Phase 2: start the Upbit ticker broker and share its handle.
         // Tauri Emitter and Axum SSE both subscribe to it.
@@ -36,6 +52,7 @@ mod app {
             registry: StrategyRegistry::new(),
             auto_trading: Mutex::new(None),
             optimization: Mutex::new(None),
+            walkforward: Mutex::new(None),
             paper_session_ids: Mutex::new(std::collections::HashMap::new()),
             tick_broker: Some(broker.clone()),
         };
@@ -47,6 +64,7 @@ mod app {
             registry: StrategyRegistry::new(),
             auto_trading: Mutex::new(None),
             optimization: Mutex::new(None),
+            walkforward: Mutex::new(None),
             paper_session_ids: Mutex::new(std::collections::HashMap::new()),
             tick_broker: Some(broker.clone()),
         });
@@ -134,12 +152,18 @@ mod app {
                 data::get_market_data,
                 simulation::list_strategies,
                 simulation::run_simulation,
+                simulation::simulate_periods,
                 optimization::start_optimization,
                 optimization::cancel_optimization,
                 optimization::get_optimization_status,
                 optimization::list_optimization_runs,
                 optimization::get_optimization_run_generation,
                 optimization::delete_optimization_run,
+                optimization::evaluate_holdout,
+                walkforward::start_walkforward,
+                walkforward::cancel_walkforward,
+                walkforward::list_walkforward_runs,
+                walkforward::get_walkforward_run,
                 trading::get_current_price,
                 trading::get_balance,
                 trading::manual_market_order,
@@ -163,6 +187,8 @@ mod app {
                 live_trading::delete_preset,
                 live_trading::create_session,
                 live_trading::set_session_order_cap,
+                live_trading::set_session_real_short,
+                live_trading::list_open_lendings,
                 live_trading::set_session_notify_discord,
                 live_trading::set_session_notify_account_ids,
                 live_trading::list_sessions,
@@ -174,10 +200,14 @@ mod app {
                 live_trading::toggle_session_mode,
                 live_trading::emergency_stop_all_real,
                 live_trading::list_pending_orders,
+                live_trading::get_recent_live_logs,
                 upbit_keys::save_upbit_keys,
                 upbit_keys::get_upbit_key_status,
                 upbit_keys::clear_upbit_keys,
                 upbit_keys::test_upbit_connection,
+                upbit_keys::get_public_ip,
+                upbit_keys::get_proxy_status,
+                upbit_keys::save_proxy_url,
                 upbit_accounts::list_upbit_accounts,
                 upbit_accounts::add_upbit_account,
                 upbit_accounts::test_upbit_account_connection,

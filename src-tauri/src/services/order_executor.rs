@@ -150,6 +150,76 @@ pub async fn execute_split_sell(
     out
 }
 
+/// `execute_cross`의 결과. 주문·조회가 중간에 실패해도 그때까지 체결된 양은 담겨 온다.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct CrossFill {
+    pub volume: f64,
+    /// 체결 대금(KRW). 평균가 = krw / volume.
+    pub krw: f64,
+    /// 매매 수수료(KRW).
+    pub fee: f64,
+    pub error: Option<String>,
+}
+
+/// 수량을 지정해 **즉시 체결되는 지정가**로 사거나 판다 (숏 진입 매도·청산 매수용).
+/// 매도는 최우선 매수호가, 매수는 최우선 매도호가에 건다. 10초 안에 다 안 차면 남은 주문을 취소하고
+/// 새 호가로 다시 건다(최대 3번). 호가 대기 주문과 달리 미체결로 남기지 않는다 — 숏은 진입이 덜 되면
+/// 수수료만 나가고, 청산이 덜 되면 위험이 열려 있기 때문이다.
+pub async fn execute_cross(client: &UpbitClient, market: &str, sell: bool, volume: f64) -> CrossFill {
+    let mut out = CrossFill::default();
+    let mut left = volume;
+    for attempt in 1..=3 {
+        let price = match client.get_orderbook(market).await.map(|ob| ob.top_of_book()) {
+            Ok(Some((bid, ask))) => if sell { bid } else { ask },
+            Ok(None) => { out.error = Some("빈 호가".into()); break; }
+            Err(e) => { out.error = Some(format!("호가 조회 실패: {e}")); break; }
+        };
+        if left * price < MIN_ORDER_KRW {
+            break;
+        }
+        let placed = if sell {
+            client.place_limit_sell_typed(market, left, price).await
+        } else {
+            client.place_limit_buy_typed(market, left, price).await
+        };
+        let mut order = match placed {
+            Ok(o) => o,
+            Err(e) => { out.error = Some(format!("주문 실패: {e}")); break; }
+        };
+        crate::live_log!(
+            "[cross] {} {} {:.8} @ {:.0} → {} ({}) 시도 {attempt}",
+            market, if sell { "매도" } else { "매수" }, left, price, order.state, order.uuid,
+        );
+        // 체결 확인. 조회가 실패하면 체결 여부를 모르므로 더 주문하지 않고 멈춘다(중복 주문 방지).
+        let mut lookup_failed = false;
+        for _ in 0..10 {
+            if order.is_done() { break; }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            match client.get_order(&order.uuid).await {
+                Ok(o) => order = o,
+                Err(e) => { out.error = Some(format!("주문 조회 실패: {e}")); lookup_failed = true; break; }
+            }
+        }
+        if !lookup_failed && !order.is_done() {
+            let _ = client.cancel_order(&order.uuid).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            match client.get_order(&order.uuid).await {
+                Ok(o) => order = o,
+                Err(e) => { out.error = Some(format!("취소 후 조회 실패: {e}")); lookup_failed = true; }
+            }
+        }
+        let v = order.executed_volume_f64();
+        out.volume += v;
+        out.krw += v * order.avg_fill_price(0.0005).unwrap_or(price);
+        out.fee += order.paid_fee.as_deref().and_then(|f| f.parse::<f64>().ok()).unwrap_or(0.0);
+        left -= v;
+        if lookup_failed || left <= 1e-8 {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

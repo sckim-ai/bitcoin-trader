@@ -1,4 +1,4 @@
-use crate::models::live::{LiveEquityPoint, LiveSession, LiveTrade, Preset};
+use crate::models::live::{LendingPosition, LiveEquityPoint, LiveSession, LiveTrade, Preset};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Result};
 
@@ -110,19 +110,21 @@ pub fn insert_session(
     Ok(conn.last_insert_rowid())
 }
 
-pub fn get_session(conn: &Connection, id: i64) -> Result<Option<LiveSession>> {
-    conn.query_row(
-        "SELECT ls.id, ls.user_id, ls.label, ls.preset_id, ls.market, ls.mode, ls.status,
+/// 세션 한 행을 읽는 SELECT (열 순서는 `row_to_session`과 맞춘다). 뒤에 WHERE를 붙여 쓴다.
+const SESSION_SELECT: &str = "SELECT ls.id, ls.user_id, ls.label, ls.preset_id, ls.market, ls.mode, ls.status,
                 ls.initial_capital, ls.start_ts, ls.real_started_at, ls.last_cycle_ts,
                 ls.last_signal, ls.current_position, ls.current_buy_price, ls.current_buy_volume,
                 ls.current_equity, ls.live_return, ls.max_daily_loss_pct, ls.max_daily_trades,
                 ls.max_order_krw, ls.created_at,
                 ls.upbit_account_id, ua.label AS account_label,
                 ua.discord_webhook_url AS account_discord_webhook,
-                ls.notify_discord, ls.notify_account_ids
+                ls.notify_discord, ls.notify_account_ids, ls.real_short, ls.max_short_krw
          FROM live_sessions ls
-         LEFT JOIN upbit_accounts ua ON ua.id = ls.upbit_account_id
-         WHERE ls.id = ?1",
+         LEFT JOIN upbit_accounts ua ON ua.id = ls.upbit_account_id";
+
+pub fn get_session(conn: &Connection, id: i64) -> Result<Option<LiveSession>> {
+    conn.query_row(
+        &format!("{SESSION_SELECT} WHERE ls.id = ?1"),
         [id],
         row_to_session,
     )
@@ -131,17 +133,7 @@ pub fn get_session(conn: &Connection, id: i64) -> Result<Option<LiveSession>> {
 
 pub fn list_sessions(conn: &Connection, user_id: i64) -> Result<Vec<LiveSession>> {
     let mut stmt = conn.prepare(
-        "SELECT ls.id, ls.user_id, ls.label, ls.preset_id, ls.market, ls.mode, ls.status,
-                ls.initial_capital, ls.start_ts, ls.real_started_at, ls.last_cycle_ts,
-                ls.last_signal, ls.current_position, ls.current_buy_price, ls.current_buy_volume,
-                ls.current_equity, ls.live_return, ls.max_daily_loss_pct, ls.max_daily_trades,
-                ls.max_order_krw, ls.created_at,
-                ls.upbit_account_id, ua.label AS account_label,
-                ua.discord_webhook_url AS account_discord_webhook,
-                ls.notify_discord, ls.notify_account_ids
-         FROM live_sessions ls
-         LEFT JOIN upbit_accounts ua ON ua.id = ls.upbit_account_id
-         WHERE ls.user_id = ?1 ORDER BY ls.created_at DESC",
+        &format!("{SESSION_SELECT} WHERE ls.user_id = ?1 ORDER BY ls.created_at DESC"),
     )?;
     let rows = stmt.query_map([user_id], row_to_session)?;
     rows.collect()
@@ -149,17 +141,7 @@ pub fn list_sessions(conn: &Connection, user_id: i64) -> Result<Vec<LiveSession>
 
 pub fn list_running_sessions(conn: &Connection) -> Result<Vec<LiveSession>> {
     let mut stmt = conn.prepare(
-        "SELECT ls.id, ls.user_id, ls.label, ls.preset_id, ls.market, ls.mode, ls.status,
-                ls.initial_capital, ls.start_ts, ls.real_started_at, ls.last_cycle_ts,
-                ls.last_signal, ls.current_position, ls.current_buy_price, ls.current_buy_volume,
-                ls.current_equity, ls.live_return, ls.max_daily_loss_pct, ls.max_daily_trades,
-                ls.max_order_krw, ls.created_at,
-                ls.upbit_account_id, ua.label AS account_label,
-                ua.discord_webhook_url AS account_discord_webhook,
-                ls.notify_discord, ls.notify_account_ids
-         FROM live_sessions ls
-         LEFT JOIN upbit_accounts ua ON ua.id = ls.upbit_account_id
-         WHERE ls.status = 'running'",
+        &format!("{SESSION_SELECT} WHERE ls.status = 'running'"),
     )?;
     let rows = stmt.query_map([], row_to_session)?;
     rows.collect()
@@ -204,6 +186,14 @@ pub fn set_session_max_order_krw(conn: &Connection, id: i64, cap: Option<f64>) -
     conn.execute(
         "UPDATE live_sessions SET max_order_krw = ?1 WHERE id = ?2",
         params![cap, id],
+    )
+}
+
+/// 실거래 숏 허용 스위치와 숏 금액 상한(`None` = 상한 없음)을 함께 저장한다.
+pub fn set_session_real_short(conn: &Connection, id: i64, enabled: bool, cap: Option<f64>) -> Result<usize> {
+    conn.execute(
+        "UPDATE live_sessions SET real_short = ?1, max_short_krw = ?2 WHERE id = ?3",
+        params![enabled as i64, cap, id],
     )
 }
 
@@ -352,7 +342,101 @@ fn row_to_session(row: &rusqlite::Row) -> Result<LiveSession> {
             row.get::<_, String>(25).as_deref().unwrap_or("[]"),
         )
         .unwrap_or_default(),
+        real_short: row.get::<_, i64>(26)? != 0,
+        max_short_krw: row.get(27)?,
     })
+}
+
+// ─── 코인빌리기 대여 (실거래 숏, 023) ───
+
+const LENDING_COLS: &str = "id, session_id, borrow_identifier, lending_uuid, currency, borrowed_volume,
+    collateral_krw, sold_volume, sold_krw, bought_volume, bought_krw, state, fee_krw, opened_at,
+    expire_at, closed_at, last_ltv";
+
+fn row_to_lending(row: &rusqlite::Row) -> Result<LendingPosition> {
+    Ok(LendingPosition {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        borrow_identifier: row.get(2)?,
+        lending_uuid: row.get(3)?,
+        currency: row.get(4)?,
+        borrowed_volume: row.get(5)?,
+        collateral_krw: row.get(6)?,
+        sold_volume: row.get(7)?,
+        sold_krw: row.get(8)?,
+        bought_volume: row.get(9)?,
+        bought_krw: row.get(10)?,
+        state: row.get(11)?,
+        fee_krw: row.get(12)?,
+        opened_at: row.get(13)?,
+        expire_at: row.get(14)?,
+        closed_at: row.get(15)?,
+        last_ltv: row.get(16)?,
+    })
+}
+
+/// 빌리기 요청을 **보내기 전에** 기록한다(state = requested). 같은 식별자는 한 번만 들어간다.
+pub fn insert_lending_position(
+    conn: &Connection,
+    session_id: i64,
+    borrow_identifier: &str,
+    currency: &str,
+    collateral_krw: f64,
+) -> Result<LendingPosition> {
+    conn.execute(
+        "INSERT INTO lending_positions (session_id, borrow_identifier, currency, collateral_krw, opened_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![session_id, borrow_identifier, currency, collateral_krw, Utc::now().to_rfc3339()],
+    )?;
+    conn.query_row(
+        &format!("SELECT {LENDING_COLS} FROM lending_positions WHERE id = ?1"),
+        [conn.last_insert_rowid()],
+        row_to_lending,
+    )
+}
+
+/// 세션의 끝나지 않은 대여(requested / open). 동시 대여 한도가 1건이라 많아야 한 행이다.
+pub fn open_lending_position(conn: &Connection, session_id: i64) -> Result<Option<LendingPosition>> {
+    conn.query_row(
+        &format!(
+            "SELECT {LENDING_COLS} FROM lending_positions
+             WHERE session_id = ?1 AND state IN ('requested', 'open') ORDER BY id DESC LIMIT 1"
+        ),
+        [session_id],
+        row_to_lending,
+    )
+    .optional()
+}
+
+/// 끝나지 않은 대여 전체 (세션 표의 만기·LTV 표시용).
+pub fn list_open_lending_positions(conn: &Connection) -> Result<Vec<LendingPosition>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {LENDING_COLS} FROM lending_positions WHERE state IN ('requested', 'open') ORDER BY id"
+    ))?;
+    let rows = stmt.query_map([], row_to_lending)?;
+    rows.collect()
+}
+
+/// 이 식별자로 빌리기를 시도한 적이 있는가 (상태와 무관). Upbit는 식별자를 실패한 요청에도 다시 못 쓰게 한다.
+pub fn lending_identifier_used(conn: &Connection, borrow_identifier: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lending_positions WHERE borrow_identifier = ?1)",
+        [borrow_identifier],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n != 0)
+}
+
+/// 진행분(대여 확정, 매도·매수 누적, 상태, 수수료)을 통째로 저장한다.
+pub fn save_lending_position(conn: &Connection, p: &LendingPosition) -> Result<usize> {
+    conn.execute(
+        "UPDATE lending_positions SET lending_uuid = ?1, borrowed_volume = ?2, sold_volume = ?3, sold_krw = ?4,
+                bought_volume = ?5, bought_krw = ?6, state = ?7, fee_krw = ?8, expire_at = ?9, closed_at = ?10,
+                last_ltv = ?11
+         WHERE id = ?12",
+        params![p.lending_uuid, p.borrowed_volume, p.sold_volume, p.sold_krw, p.bought_volume, p.bought_krw,
+                p.state, p.fee_krw, p.expire_at, p.closed_at, p.last_ltv, p.id],
+    )
 }
 
 // ─── Live Trades ───
@@ -370,10 +454,15 @@ pub fn insert_trade(
     pnl_pct: Option<f64>,
     is_real: bool,
 ) -> Result<i64> {
+    // upbit_account_id는 인자로 받지 않고 세션에서 직접 읽어 스냅샷으로 박는다.
+    // 호출부가 7곳이라 인자를 늘리는 대신 서브쿼리로 처리 — 어느 경로로 기록되든
+    // 계정이 빠질 수 없다는 이점도 있다.
     conn.execute(
         "INSERT INTO live_trades
-            (session_id, ts, side, price, volume, fee, signal, pnl, pnl_pct, is_real)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            (session_id, ts, side, price, volume, fee, signal, pnl, pnl_pct, is_real,
+             upbit_account_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+             (SELECT upbit_account_id FROM live_sessions WHERE id = ?1))",
         params![session_id, ts, side, price, volume, fee, signal, pnl, pnl_pct,
                 if is_real { 1 } else { 0 }],
     )?;
@@ -382,7 +471,8 @@ pub fn insert_trade(
 
 pub fn list_trades(conn: &Connection, session_id: i64) -> Result<Vec<LiveTrade>> {
     let mut stmt = conn.prepare(
-        "SELECT id, session_id, ts, side, price, volume, fee, signal, pnl, pnl_pct, is_real
+        "SELECT id, session_id, ts, side, price, volume, fee, signal, pnl, pnl_pct, is_real,
+                upbit_account_id
          FROM live_trades WHERE session_id = ?1 ORDER BY ts ASC, id ASC",
     )?;
     let rows = stmt.query_map([session_id], |row| Ok(LiveTrade {
@@ -397,6 +487,7 @@ pub fn list_trades(conn: &Connection, session_id: i64) -> Result<Vec<LiveTrade>>
         pnl: row.get(8)?,
         pnl_pct: row.get(9)?,
         is_real: row.get::<_, i64>(10)? != 0,
+        upbit_account_id: row.get(11)?,
     }))?;
     rows.collect()
 }
@@ -612,6 +703,70 @@ mod tests {
         conn.execute_batch(include_str!("../../migrations/013_pending_cost_basis.sql")).unwrap();
         conn.execute_batch(include_str!("../../migrations/014_upbit_accounts.sql")).unwrap();
         conn
+    }
+
+    /// 전체 마이그레이션을 거친 DB (위 `setup_db`는 014까지만 돌린다).
+    fn full_db(name: &str) -> (Connection, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("bt_live_repo_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        (crate::db::schema::initialize(&path).unwrap(), path)
+    }
+
+    #[test]
+    fn real_short_switch_and_lending_position_round_trip() {
+        let (conn, path) = full_db("lending");
+        let preset = insert_preset(&conn, 1, "v15", "V15-ML", "{}", "manual", None, None, None, None, None, None, None).unwrap();
+        let sid = insert_session(&conn, 1, "s", preset, "KRW-ETH", "paper", 1_000_000.0, "2026-01-01T00:00:00+00:00", None).unwrap();
+
+        // 스위치는 기본 꺼짐, 상한 없음
+        let s = get_session(&conn, sid).unwrap().unwrap();
+        assert!(!s.real_short);
+        assert_eq!(s.max_short_krw, None);
+        set_session_real_short(&conn, sid, true, Some(30_000.0)).unwrap();
+        assert!(list_running_sessions(&conn).unwrap().is_empty()); // 정지 상태
+        let s = list_sessions(&conn, 1).unwrap().remove(0);
+        assert!(s.real_short);
+        assert_eq!(s.max_short_krw, Some(30_000.0));
+
+        // 대여 기록: 요청 → 확정 → 매도 → 되사기 → 종료
+        let id = "s1-20261129T0100-borrow";
+        assert!(open_lending_position(&conn, sid).unwrap().is_none());
+        assert!(!lending_identifier_used(&conn, id).unwrap());
+        let mut p = insert_lending_position(&conn, sid, id, "ETH", 50_000.0).unwrap();
+        assert_eq!((p.state.as_str(), p.borrowed_volume, p.lending_uuid.clone()), ("requested", 0.0, None));
+        assert!(lending_identifier_used(&conn, id).unwrap());
+        // 같은 식별자는 두 번 들어가지 않는다
+        assert!(insert_lending_position(&conn, sid, id, "ETH", 50_000.0).is_err());
+
+        p.lending_uuid = Some("ff4cfe7b".into());
+        p.borrowed_volume = 0.01346499;
+        p.sold_volume = 0.01346499;
+        p.sold_krw = 0.01346499 * 2_228_000.0;
+        p.state = "open".into();
+        p.expire_at = Some("2026-12-29T10:28:27+09:00".into());
+        p.last_ltv = Some(0.6);
+        save_lending_position(&conn, &p).unwrap();
+        assert_eq!(open_lending_position(&conn, sid).unwrap().as_ref(), Some(&p));
+        assert_eq!(list_open_lending_positions(&conn).unwrap(), vec![p.clone()]);
+        assert!((p.entry_price().unwrap() - 2_228_000.0).abs() < 1e-6);
+
+        p.bought_volume = 0.01346499;
+        p.bought_krw = 0.01346499 * 2_230_000.0;
+        p.state = "closed".into();
+        p.fee_krw = Some(15.01);
+        p.closed_at = Some("2026-11-29T01:28:49+00:00".into());
+        save_lending_position(&conn, &p).unwrap();
+        assert!(open_lending_position(&conn, sid).unwrap().is_none());
+        assert!(list_open_lending_positions(&conn).unwrap().is_empty());
+        assert!(lending_identifier_used(&conn, id).unwrap());
+
+        // 다시 부팅해도(마이그레이션 재실행) 기록과 스위치가 그대로다
+        drop(conn);
+        let conn = crate::db::schema::initialize(&path).unwrap();
+        assert!(get_session(&conn, sid).unwrap().unwrap().real_short);
+        assert!(lending_identifier_used(&conn, id).unwrap());
     }
 
     // ─── Presets ───

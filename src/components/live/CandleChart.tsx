@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  createChart, ColorType,
-  type IChartApi, type ISeriesApi, type SeriesMarker, type Time, type UTCTimestamp,
+  createChart, ColorType, LineStyle,
+  type IChartApi, type IPriceLine, type ISeriesApi, type SeriesMarker, type Time, type UTCTimestamp,
 } from "lightweight-charts";
 import type { LiveSession, LiveTrade, MarketData, SignalEvent, TickData } from "../../types";
 import {
@@ -10,6 +10,7 @@ import {
 } from "./charts/runningCandle";
 import { colorFor } from "./charts/sessionPalette";
 import { mergeSplitFills } from "./charts/mergeSplitFills";
+import { capitalPnlSuffix } from "./charts/capitalPnlSuffix";
 
 interface Props {
   /** Already filtered by parent to the visible time window. */
@@ -24,9 +25,34 @@ interface Props {
    *  is still passed in so the palette stays stable across toggles — we only
    *  skip drawing inside the marker loop. */
   hiddenSessionIds?: number[];
+  /** V15-ML 세션을 골랐을 때만: 그 프리셋의 진입·청산 기준(엔진이 실제로 쓰는 값). 있으면 신호 띠를 그린다. */
+  mlLevels?: MlLevels | null;
+  /** true면 창의 시작이 바뀌어도 보던 위치를 유지한다(왼쪽 자동 확장). false면 새 창에 맞춘다. */
+  preserveView?: boolean;
+  /** 사용자가 첫 봉보다 왼쪽(빈 곳)까지 끌거나 줌아웃했을 때 호출. 더 과거가 없거나 조회 중이면 넘기지 않는다. */
+  onReachStart?: () => void;
   /** Called once when the underlying chart is created; null on unmount. */
   onChartReady?: (chart: IChartApi | null) => void;
 }
+
+/** V15-ML 기준값. 신호가 `in` 이상이면 진입, `out` 미만이면 청산, 그 사이는 보유 중일 때만 유지. */
+export interface MlLevels {
+  longIn: number;
+  longOut: number;
+  shortOn: boolean;
+  shortIn: number;
+  shortOut: number;
+}
+
+const ML_LONG = "16, 185, 129";
+const ML_SHORT = "217, 70, 239";
+/** 기준 대비 위치를 진하기로: 진입 기준 이상 = 진하게, 유지 구간 = 중간, 청산 기준 미만 = 흐리게. */
+const mlAlpha = (v: number, inLv: number, outLv: number) => (v >= inLv ? 1 : v >= outLv ? 0.55 : 0.22);
+const mlZone = (v: number, inLv: number, outLv: number) =>
+  v >= inLv ? "진입 기준 이상" : v >= outLv ? "유지 구간" : "청산 기준 미만";
+
+/** 첫 봉 왼쪽으로 빈 곳이 이만큼(봉 수) 보이면 과거 구간을 더 요청한다. fit 직후의 0.5봉 여백과 구분하기 위한 여유. */
+const REACH_START_BARS = 5;
 
 /** Signal-type → strip colour. Keys match the lowercase strings emitted by
  *  the engine's `determine_signal_type`. */
@@ -37,6 +63,10 @@ const STRIP_COLORS: Record<string, string> = {
   hold: "rgba(251, 191, 36, 0.85)",
   "sell ready": "rgba(251, 146, 60, 0.85)",
   sell: "rgba(239, 68, 68, 1.0)",
+  // 숏(V15-ML): 진입 / 유지 / 청산
+  short: "rgba(217, 70, 239, 1.0)",
+  "short hold": "rgba(59, 130, 246, 0.8)",
+  cover: "rgba(34, 211, 238, 1.0)",
 };
 
 interface OverlayState {
@@ -53,24 +83,30 @@ interface OverlayState {
  *         distort the candle Y axis (when sessions/trades change)
  *   - 3: overlay visibility toggles
  *   - 4: tick → running candle
+ *   - 6: fit to the window when its start changes (unless `preserveView`)
+ *   - 7: ask the parent for older bars when the user goes past the left edge
  *
- * No setVisibleRange logic here. Parent filters the data to the user's chosen
- * window; lightweight-charts auto-fits to whatever it's given.
+ * Parent owns the window: it filters the data to it, and widens it when
+ * `onReachStart` fires.
  */
 export default function CandleChart({
-  marketData, sessions, tradesBySession, tick, signals, hiddenSessionIds, onChartReady,
+  marketData, sessions, tradesBySession, tick, signals, hiddenSessionIds, mlLevels,
+  preserveView, onReachStart, onChartReady,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const stripSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const mlLongRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const mlShortRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const mlLinesRef = useRef<Array<[ISeriesApi<"Histogram">, IPriceLine]>>([]);
   const smaSeriesRef = useRef<ISeriesApi<"Line">[]>([]);
   const bbSeriesRef = useRef<ISeriesApi<"Line">[]>([]);
   const sessionSeriesRef = useRef<Record<number, ISeriesApi<"Line">>>({});
   const runningRef = useRef<RunningCandleState>({ current: null });
   // Tracks the first candle's timestamp. setData() leaves timeScale untouched,
-  // so we must call fitContent() ourselves when the user's window start changes
+  // so effect 6 calls fitContent() when the window start changes
   // (rangeStart edit → cutoff slides → first candle's timestamp changes).
   // Live ticks only extend the tail, so this stays stable and won't re-fit.
   const firstCandleTimeRef = useRef<number | null>(null);
@@ -144,6 +180,21 @@ export default function CandleChart({
       visible: false,
     });
 
+    // V15-ML 신호 띠: 롱 신호는 위(+), 숏 신호는 아래(−)로 뻗는 막대. 눈금은 −1 ~ +1로 고정해
+    // 기준선 위치가 데이터에 따라 움직이지 않게 한다. 기준이 없으면(다른 전략) 데이터를 비워 둔다.
+    const mlSeries = () => chart.addHistogramSeries({
+      priceScaleId: "ml",
+      priceLineVisible: false,
+      lastValueVisible: false,
+      autoscaleInfoProvider: () => ({ priceRange: { minValue: -1.05, maxValue: 1.05 } }),
+    });
+    mlLongRef.current = mlSeries();
+    mlShortRef.current = mlSeries();
+    chart.priceScale("ml").applyOptions({
+      scaleMargins: { top: 0.6, bottom: 0.27 }, // 신호 띠 60-73% (기준이 있을 때만 캔들을 위로 줄임)
+      visible: false,
+    });
+
     onChartReady?.(chart);
 
     return () => {
@@ -153,6 +204,9 @@ export default function CandleChart({
       candleSeriesRef.current = null;
       volumeSeriesRef.current = null;
       stripSeriesRef.current = null;
+      mlLongRef.current = null;
+      mlShortRef.current = null;
+      mlLinesRef.current = [];
       smaSeriesRef.current = [];
       bbSeriesRef.current = [];
       sessionSeriesRef.current = {};
@@ -189,16 +243,6 @@ export default function CandleChart({
       time: c.time as UTCTimestamp, open: c.open, high: c.high, low: c.low, close: c.close,
     })));
     runningRef.current = initRunning(chartCandles);
-
-    // Re-fit timeScale only when the visible window's left edge has moved
-    // (initial mount OR user changed `rangeStart` upstream). Live tick updates
-    // append to the tail without touching the first candle's timestamp, so
-    // they don't trigger a fit — preserving any zoom/pan the user has done.
-    const firstTime = chartCandles[0]?.time ?? null;
-    if (firstTime !== firstCandleTimeRef.current) {
-      chart.timeScale().fitContent();
-      firstCandleTimeRef.current = firstTime;
-    }
 
     volumeSeries.setData(marketData.map(m => ({
       time: isoToUtcSec(m.candle.timestamp) as UTCTimestamp,
@@ -281,10 +325,16 @@ export default function CandleChart({
       // 봉에 stack되는 시각적 중복을 차트 단계에서 제거.
       const trades = mergeSplitFills(tradesBySession[session.id] ?? []);
       for (const t of trades) {
-        const baseLabel = t.is_real ? `${session.label} (R)` : session.label;
+        // 숏 진입(short)은 매도 주문, 숏 청산(cover)은 매수 주문이라 화살표 방향은 주문 방향을 따른다.
+        const sideTag = t.side === "short" ? " 숏" : t.side === "cover" ? " 숏청산" : "";
+        const baseLabel = (t.is_real ? `${session.label} (R)` : session.label) + sideTag;
         const time = isoToUtcSec(t.ts) as UTCTimestamp;
-        const position = t.side === "buy" ? "belowBar" : "aboveBar";
-        const shape = t.side === "buy" ? "arrowUp" : "arrowDown";
+        const isBuyOrder = t.side === "buy" || t.side === "cover";
+        // 롱 ↔ 숏 전환은 인접한 두 봉에 연달아 찍힌다(매도 → 숏, 숏청산 → 매수). 둘을 같은 쪽에
+        // 두면 글자가 겹치므로 숏 거래는 반대쪽에 둔다: 숏 진입은 봉 아래, 숏청산은 봉 위.
+        const isShortLeg = t.side === "short" || t.side === "cover";
+        const position = isBuyOrder !== isShortLeg ? "belowBar" : "aboveBar";
+        const shape = isBuyOrder ? "arrowUp" : "arrowDown";
         const size = t.is_real ? 2 : 1;
 
         // sell + pnl이 있으면 같은 시점에 마커 두 개를 stack해 두 줄을 표현.
@@ -299,7 +349,7 @@ export default function CandleChart({
         // 두 마커 모두 같은 shape를 가져 화살표가 두 번 그려지지만, 두 번째
         // 마커의 shape을 'square' size=0 으로 두면 이름 마커의 화살표만
         // 시각적으로 부각됨.
-        if (t.side === "sell" && t.pnl_pct != null) {
+        if ((t.side === "sell" || t.side === "cover") && t.pnl_pct != null) {
           const pnlColor = t.pnl_pct >= 0 ? PROFIT : LOSS;
           const sign = t.pnl_pct >= 0 ? "+" : "";
           // 위→아래 표시 의도:
@@ -313,10 +363,11 @@ export default function CandleChart({
           // 화살표를 가져야 함 → 수익률 마커가 arrow, 이름 마커는 invisible.
           //
           // 1) 수익률 + arrowDown — 아래쪽 (먼저 push)
+          //    숏청산의 수익률은 빌려 판 금액 대비라서 자금 대비 값을 함께 적는다(세션 표 Live와 같은 기준).
           allMarkers.push({
             time, position, shape, size,
             color: pnlColor,
-            text: `${sign}${(t.pnl_pct * 100).toFixed(2)}%`,
+            text: `${sign}${(t.pnl_pct * 100).toFixed(2)}%${capitalPnlSuffix(t, session.initial_capital)}`,
           });
           // 2) 이름 + invisible shape — 위쪽 (나중에 push)
           allMarkers.push({
@@ -333,6 +384,57 @@ export default function CandleChart({
     allMarkers.sort((a, b) => (a.time as number) - (b.time as number));
     candleSeries.setMarkers(allMarkers);
   }, [sessions, tradesBySession, hiddenSessionIds]);
+
+  // ── 2c. V15-ML 신호 띠 + 기준선 ──────────────────────────────────────
+  useEffect(() => {
+    const chart = chartRef.current;
+    const long = mlLongRef.current;
+    const short = mlShortRef.current;
+    if (!chart || !long || !short) return;
+
+    mlLinesRef.current.forEach(([s, line]) => s.removePriceLine(line));
+    mlLinesRef.current = [];
+    // 띠가 있을 때만 캔들 영역을 줄여 자리를 만든다.
+    chart.priceScale("right").applyOptions({
+      scaleMargins: { top: 0.05, bottom: mlLevels ? 0.42 : 0.25 },
+    });
+    if (!mlLevels) {
+      long.setData([]);
+      short.setData([]);
+      return;
+    }
+
+    const { longIn, longOut, shortOn, shortIn, shortOut } = mlLevels;
+    long.setData(marketData.map((m) => {
+      const v = m.indicators.ml_signal ?? 0;
+      return {
+        time: isoToUtcSec(m.candle.timestamp) as UTCTimestamp,
+        value: v,
+        color: `rgba(${ML_LONG}, ${mlAlpha(v, longIn, longOut)})`,
+      };
+    }));
+    short.setData(!shortOn ? [] : marketData.map((m) => {
+      const v = m.indicators.ml_short_signal ?? 0;
+      return {
+        time: isoToUtcSec(m.candle.timestamp) as UTCTimestamp,
+        value: -v,
+        color: `rgba(${ML_SHORT}, ${mlAlpha(v, shortIn, shortOut)})`,
+      };
+    }));
+
+    // 실선 = 진입 기준, 점선 = 청산 기준. 둘이 같으면 실선 하나만.
+    const line = (s: ISeriesApi<"Histogram">, price: number, rgb: string, style: LineStyle) => {
+      mlLinesRef.current.push([s, s.createPriceLine({
+        price, color: `rgba(${rgb}, 0.9)`, lineWidth: 1, lineStyle: style, axisLabelVisible: false, title: "",
+      })]);
+    };
+    line(long, longIn, ML_LONG, LineStyle.Solid);
+    if (longOut < longIn) line(long, longOut, ML_LONG, LineStyle.Dashed);
+    if (shortOn) {
+      line(short, -shortIn, ML_SHORT, LineStyle.Solid);
+      if (shortOut < shortIn) line(short, -shortOut, ML_SHORT, LineStyle.Dashed);
+    }
+  }, [marketData, mlLevels]);
 
   // ── 3. Overlay toggles ───────────────────────────────────────────────
   useEffect(() => {
@@ -404,6 +506,44 @@ export default function CandleChart({
     series.setData(data);
   }, [marketData, signals]);
 
+  // ── 6. 창 맞춤 ───────────────────────────────────────────────────────
+  // 창의 왼쪽 시작이 바뀌었을 때만(첫 마운트, From 직접 변경) 맞춘다. 라이브 틱과 매시 갱신은
+  // 꼬리만 늘리므로 사용자가 잡은 줌/팬이 유지된다. 시간축은 모든 시리즈의 합집합이라, 위 효과들이
+  // 전부 새 데이터를 넣은 뒤인 여기서 맞춰야 한다(일부만 잘린 상태로 맞추면 옛 범위에 맞춰진다).
+  // 왼쪽 자동 확장(`preserveView`)일 때는 맞추지 않는다 — 스크롤 위치가 마지막 봉 기준이라
+  // 앞에 봉이 붙어도 보던 화면이 그대로다.
+  useEffect(() => {
+    const firstTime = marketData.length > 0 ? isoToUtcSec(marketData[0].candle.timestamp) : null;
+    if (firstTime === firstCandleTimeRef.current) return;
+    firstCandleTimeRef.current = firstTime;
+    if (!preserveView) chartRef.current?.timeScale().fitContent();
+  }, [marketData, preserveView]);
+
+  // ── 7. 왼쪽 끝 도달 → 과거 구간 요청 ─────────────────────────────────
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart || !onReachStart) return;
+    let raf = 0;
+    const check = () => {
+      const range = chart.timeScale().getVisibleLogicalRange();
+      const bars = range && candleSeriesRef.current?.barsInLogicalRange(range);
+      if (bars && bars.barsBefore < -REACH_START_BARS) onReachStart();
+    };
+    // 범위 이벤트는 setData 도중(맞추기 전의 임시 범위)에도 올 수 있어, 다음 프레임에 최종 범위로 판정한다.
+    const schedule = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(check);
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(schedule);
+    // 방금 붙은 구간으로도 빈 곳이 남았으면(많이 줌아웃한 상태) 이어서 요청한다.
+    schedule();
+    return () => {
+      cancelAnimationFrame(raf);
+      // 언마운트 때는 효과 1의 정리가 먼저 돌아 차트가 이미 없다.
+      chartRef.current?.timeScale().unsubscribeVisibleLogicalRangeChange(schedule);
+    };
+  }, [onReachStart]);
+
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -418,10 +558,45 @@ export default function CandleChart({
           <Legend label="Hold" color={STRIP_COLORS.hold} />
           <Legend label="Sell Ready" color={STRIP_COLORS["sell ready"]} />
           <Legend label="Sell" color={STRIP_COLORS.sell} />
+          <Legend label="Short" color={STRIP_COLORS.short} />
+          <Legend label="Short Hold" color={STRIP_COLORS["short hold"]} />
+          <Legend label="Cover" color={STRIP_COLORS.cover} />
           <Legend label="Ready" color={STRIP_COLORS.ready} />
         </div>
       </div>
+      {mlLevels && <MlReadout levels={mlLevels} last={marketData[marketData.length - 1]?.indicators} />}
       <div ref={containerRef} className="w-full h-[480px] bg-[#0c0c0f] border border-[#1e1e26] rounded-xl" />
+    </div>
+  );
+}
+
+/** V15-ML: 최신 신호 값과 기준, 그리고 기준 대비 위치를 한 줄로. */
+function MlReadout({ levels, last }: { levels: MlLevels; last: MarketData["indicators"] | undefined }) {
+  const item = (label: string, rgb: string, v: number, inLv: number, outLv: number) => (
+    <span className="inline-flex items-center gap-1.5">
+      <span className="text-zinc-400">{label}</span>
+      <span className="font-data text-zinc-100">{v.toFixed(1)}</span>
+      <span
+        className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+        style={{ background: `rgba(${rgb}, ${mlAlpha(v, inLv, outLv) * 0.35})`, color: `rgb(${rgb})` }}
+      >
+        {mlZone(v, inLv, outLv)}
+      </span>
+      <span className="text-zinc-500">
+        진입 ≥ {inLv.toFixed(1)}{outLv < inLv ? ` · 청산 < ${outLv.toFixed(1)}` : " (청산 기준도 같음)"}
+      </span>
+    </span>
+  );
+  return (
+    <div className="flex items-center gap-x-5 gap-y-1 flex-wrap text-xs px-1">
+      <span className="text-zinc-300 font-semibold">V15 신호</span>
+      {item("롱", ML_LONG, last?.ml_signal ?? 0, levels.longIn, levels.longOut)}
+      {levels.shortOn
+        ? item("숏", ML_SHORT, last?.ml_short_signal ?? 0, levels.shortIn, levels.shortOut)
+        : <span className="text-zinc-500">숏 꺼짐</span>}
+      <span className="text-zinc-600 text-[10px]">
+        아래 띠: 위 = 롱, 아래 = 숏 · 실선 = 진입 기준, 점선 = 청산 기준 · 매시 :02 갱신
+      </span>
     </div>
   );
 }

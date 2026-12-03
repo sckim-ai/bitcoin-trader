@@ -32,7 +32,7 @@ fn safe_rsi(rsi: f64) -> f64 {
 
 impl Strategy for RegimeAdaptiveV31Strategy {
     fn name(&self) -> &str {
-        "Regime Adaptive TV (V3.1)"
+        "Regime Adaptive TV (V3.1) [실험적]"
     }
 
     fn description(&self) -> &str {
@@ -287,6 +287,8 @@ impl Strategy for RegimeAdaptiveV31Strategy {
                             sell_signal: "regime_sell_tv".into(),
                             buy_timestamp: data[buy_index].candle.timestamp.to_rfc3339(),
                             sell_timestamp: current.candle.timestamp.to_rfc3339(),
+                            side: "long".into(),
+                            weight: 1.0,
                         });
                         result.sell_signals += 1;
 
@@ -493,7 +495,6 @@ impl Strategy for RegimeAdaptiveV31Strategy {
             ParameterRange { name: "v31_sell_max_hold_pow".into(), min: 0.1, max: 5.0, step: 0.1 },
             ParameterRange { name: "v31_fee_rate".into(), min: 0.0, max: 0.005, step: 0.0001 },
             ParameterRange { name: "v31_min_hold_bars".into(), min: 1.0, max: 48.0, step: 1.0 },
-            ParameterRange { name: "v31_volume_lookback".into(), min: 5.0, max: 100.0, step: 5.0 },
             // 신규 파라미터화된 4개
             ParameterRange { name: "v31_cutoff_tv_mult".into(), min: 0.5, max: 3.0, step: 0.05 },
             ParameterRange { name: "v31_urgent_sell_tv_mult".into(), min: 1.0, max: 5.0, step: 0.1 },

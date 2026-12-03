@@ -26,11 +26,18 @@ pub struct OptimizationHandle {
     pub last_generation: Arc<Mutex<usize>>,
 }
 
+/// 실행 중인 워크포워드 검증 — `cancel_token`을 켜면 진행 중인 fold에서 멈추고, 끝난 반복까지만 남는다.
+pub struct WalkforwardHandle {
+    pub cancel_token: Arc<AtomicBool>,
+    pub run_id: i64,
+}
+
 pub struct AppState {
     pub db: Mutex<Connection>,
     pub registry: StrategyRegistry,
     pub auto_trading: Mutex<Option<AutoTradingHandle>>,
     pub optimization: Mutex<Option<OptimizationHandle>>,
+    pub walkforward: Mutex<Option<WalkforwardHandle>>,
     /// Phase 1: 실행 중인 페이퍼 세션 id 집합. 스케줄러가 DB에서 직접
     /// 로드하지만, UI의 즉시성을 위한 캐시.
     pub paper_session_ids: Mutex<HashMap<i64, ()>>,
@@ -48,6 +55,7 @@ impl AppState {
             registry: StrategyRegistry::new(),
             auto_trading: Mutex::new(None),
             optimization: Mutex::new(None),
+            walkforward: Mutex::new(None),
             paper_session_ids: Mutex::new(HashMap::new()),
             tick_broker: None,
         }

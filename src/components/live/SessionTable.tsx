@@ -1,7 +1,7 @@
 import { MessageCircle, MessageCircleOff } from "lucide-react";
 import { Button } from "../ui/Button";
 import { Badge } from "../ui/Badge";
-import type { LiveSession, Preset, TickData } from "../../types";
+import type { LendingPosition, LiveSession, Preset, TickData } from "../../types";
 import { deriveSessionPnl, useLiveTradingStore } from "../../stores/liveTradingStore";
 import { colorFor } from "./charts/sessionPalette";
 
@@ -9,6 +9,8 @@ interface Props {
   sessions: LiveSession[];
   presets: Preset[];
   ticks: Record<string, TickData>;
+  /** 세션이 만든 코인빌리기 대여 중 끝나지 않은 것 (실거래 숏). */
+  lendings?: LendingPosition[];
   onStart: (id: number) => void;
   onStop: (id: number) => void;
   onDelete: (id: number) => void;
@@ -29,7 +31,7 @@ function fmtPct(v: number) {
 }
 
 export default function SessionTable({
-  sessions, presets, ticks, onStart, onStop, onDelete, onPromoteRequest, onDemote, onEditNotifyChannels,
+  sessions, presets, ticks, lendings = [], onStart, onStop, onDelete, onPromoteRequest, onDemote, onEditNotifyChannels,
 }: Props) {
   const hiddenSessionIds = useLiveTradingStore((s) => s.hiddenSessionIds);
   const toggleSessionVisibility = useLiveTradingStore((s) => s.toggleSessionVisibility);
@@ -53,7 +55,7 @@ export default function SessionTable({
           <th className="text-left">Position</th>
           <th className="text-right">Equity</th>
           <th className="text-right" title="Preset 저장 시 측정한 백테스트 결과">Backtest</th>
-          <th className="text-right" title="Start 누른 시점 이후 발생한 매매 누적">Live</th>
+          <th className="text-right" title="Start 누른 시점 이후 청산된 거래의 자금 대비 누적 수익률. 숏은 숏 규모만큼만 반영합니다(규모 0.5, 숏 +28% → 약 +14%).">Live</th>
           <th className="text-right">Unrealized</th>
           <th className="text-left">Signal</th>
           <th className="text-right">Last Cycle</th>
@@ -69,6 +71,10 @@ export default function SessionTable({
           const baselineTrades = preset?.baseline_trades;
           const visible = !hiddenSessionIds.includes(s.id);
           const color = colorFor(s.id, sortedSessionIds);
+          // 백엔드가 reconcile 실패 cycle에 남기는 마커("auth error"/"api error").
+          // 신호 어휘 밖의 값이므로 접미사만 보고 판별한다.
+          const signalFailed = s.last_signal?.endsWith("error") ?? false;
+          const loan = lendings.find((l) => l.session_id === s.id);
           return (
             <tr key={s.id} className="border-b border-zinc-900 hover:bg-zinc-900/40">
               <td className="py-2 text-center">
@@ -113,12 +119,22 @@ export default function SessionTable({
                     {s.mode === "real" ? "REAL" : "paper"}
                   </Badge>
                   {s.mode === "real" ? (
-                    <span
-                      className="text-[10px] text-zinc-600 font-data italic"
-                      title="Daily loss / trade-count auto-stop is currently disabled. Use Kill switch for manual emergency stop."
-                    >
-                      limits off
-                    </span>
+                    <>
+                      <span
+                        className="text-[10px] text-zinc-600 font-data italic"
+                        title="Daily loss / trade-count auto-stop is currently disabled. Use Kill switch for manual emergency stop."
+                      >
+                        limits off
+                      </span>
+                      {s.real_short && (
+                        <span
+                          className="text-[10px] text-rose-400 font-data"
+                          title="실거래 숏 허용: 숏 신호에 코인빌리기로 실제로 빌려서 팝니다. → Paper 후 다시 → Real에서 바꿀 수 있습니다."
+                        >
+                          숏 허용{s.max_short_krw != null ? ` ≤ ${s.max_short_krw.toLocaleString()}` : ""}
+                        </span>
+                      )}
+                    </>
                   ) : (() => {
                     const channelCount = s.notify_account_ids?.length ?? 0;
                     const on = channelCount > 0;
@@ -148,14 +164,24 @@ export default function SessionTable({
                 </Badge>
               </td>
               <td>
-                <Badge variant={s.current_position === "holding" ? "amber" : "default"}>
+                <Badge variant={s.current_position === "holding" ? "amber" : s.current_position === "short" ? "red" : "default"}>
                   {s.current_position}
-                  {s.current_position === "holding" && s.current_buy_price != null && (
+                  {s.current_position !== "idle" && s.current_buy_price != null && (
                     <span className="ml-1 text-[10px] text-zinc-400 font-data">
                       @ {s.current_buy_price.toLocaleString()}
                     </span>
                   )}
                 </Badge>
+                {loan && (
+                  <div
+                    className="text-[10px] text-zinc-500 font-data mt-0.5"
+                    title={`코인빌리기 대여 ${loan.borrowed_volume} ${loan.currency}, 담보 ${loan.collateral_krw.toLocaleString()}원. LTV 80% 이상이거나 28일째면 자동 청산합니다.`}
+                  >
+                    {loan.state === "requested"
+                      ? "대여 확인 중"
+                      : `만기 ${loan.expire_at?.slice(5, 10) ?? "?"} · LTV ${loan.last_ltv != null ? `${Math.round(loan.last_ltv * 100)}%` : "?"}`}
+                  </div>
+                )}
               </td>
               <td className="text-right font-data text-zinc-200">
                 {Math.round(derived.currentEquity).toLocaleString()}
@@ -178,11 +204,20 @@ export default function SessionTable({
                 </div>
               </td>
               <td className={`text-right font-data ${pctColor(derived.unrealizedPnlPct)}`}>
-                {s.current_position === "holding"
+                {s.current_position !== "idle"
                   ? fmtPct(derived.unrealizedPnlPct)
                   : "--"}
               </td>
-              <td className="text-zinc-400">{s.last_signal ?? "--"}</td>
+              <td
+                className={signalFailed ? "text-rose-400 font-medium" : "text-zinc-400"}
+                title={
+                  signalFailed
+                    ? "Upbit 연동 실패 — 이 사이클은 잔고 조회와 주문이 모두 실행되지 않았습니다. API 키의 허용 IP를 확인하세요."
+                    : undefined
+                }
+              >
+                {s.last_signal ?? "--"}
+              </td>
               <td className="text-right text-zinc-500 text-xs">
                 {s.last_cycle_ts?.slice(11, 16) ?? "--"}
               </td>

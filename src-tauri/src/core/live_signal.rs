@@ -86,10 +86,14 @@ pub fn resolve_live_signal(sim_signal: &str, position: i32) -> &'static str {
     match (position, sim_signal) {
         (0, "buy")        => "buy",
         (0, "buy ready")  => "buy ready",
+        // 숏(V15-ML): 미보유에서만 진입, 숏 보유 중에는 청산만 본다.
+        (0, "short")      => "short",
         (0, _)            => "ready",
         (1, "sell")       => "sell",
         (1, "sell ready") => "sell ready",
         (1, _)            => "hold",
+        (-1, "cover")     => "cover",
+        (-1, _)           => "short hold",
         // Unknown position (defensive) — treat as idle.
         _ => "ready",
     }
@@ -138,7 +142,18 @@ mod tests {
     #[test]
     fn unknown_position_defaults_to_ready() {
         assert_eq!(resolve_live_signal("buy", 99), "ready");
-        assert_eq!(resolve_live_signal("sell", -1), "ready");
+        assert_eq!(resolve_live_signal("sell", -2), "ready");
+    }
+
+    #[test]
+    fn short_signals() {
+        assert_eq!(resolve_live_signal("short", 0), "short");
+        assert_eq!(resolve_live_signal("short hold", 0), "ready", "시뮬만 숏 보유 중이면 진입하지 않는다");
+        assert_eq!(resolve_live_signal("cover", 0), "ready");
+        assert_eq!(resolve_live_signal("cover", -1), "cover");
+        assert_eq!(resolve_live_signal("short hold", -1), "short hold");
+        assert_eq!(resolve_live_signal("buy", -1), "short hold", "숏 보유 중 매수 신호는 청산을 거친 뒤에 처리");
+        assert_eq!(resolve_live_signal("short", 1), "hold");
     }
 
     #[test]

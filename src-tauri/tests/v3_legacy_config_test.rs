@@ -951,6 +951,9 @@ fn v3_nsga2_reoptimize_on_clean_day_psy() {
         min_win_rate: 50.0,   // avoid pathological "1 trade, 100% winrate"
         min_trades: 20,
         min_return: 0.0,
+        patience: 0,
+        slippage: 0.0,
+        allow_short: false,
     };
     let optimizer = Nsga2Optimizer::new(config);
     let start_t = std::time::Instant::now();

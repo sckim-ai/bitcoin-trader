@@ -12,6 +12,11 @@ use std::sync::{Arc, Mutex};
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
+/// Session ids that have already fired a "real auth failed" alert this run.
+/// Stops the hourly 401/IP-unverified reconcile error from re-notifying every
+/// cycle — one alert per outage, re-armed once the session reconciles OK again.
+static AUTH_ALERTED: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+
 /// Output of a single session cycle — what to log/emit.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SessionCycleOutput {
@@ -21,6 +26,15 @@ pub struct SessionCycleOutput {
     pub current_position: String,
     pub current_equity: f64,
     pub live_return: f64,
+}
+
+/// 페이퍼 숏의 수량: 자금의 `v15_short_size`만큼을 진입가로 나눈 값.
+fn open_short_volume(initial_capital: f64, params: &TradingParameters, price: f64) -> f64 {
+    if price > 0.0 {
+        initial_capital * crate::strategies::trend_band_v8::ShortTerms::of(params).size / price
+    } else {
+        0.0
+    }
 }
 
 /// Compute the KRW amount actually sent to the exchange given a balance
@@ -83,6 +97,76 @@ pub fn weighted_avg_fill(
         acc
     });
     if sum_v > 0.0 { Some(sum_pv / sum_v) } else { None }
+}
+
+/// `last_signal` markers for a real cycle whose Upbit reconcile failed — the
+/// balance read and the order path both died, so nothing was executed. Kept
+/// outside the six-signal vocabulary on purpose: nothing string-matches them
+/// for behavior, and the session table renders them as an explicit failure.
+/// Frontend (`SessionTable`) keys its red styling off the `error` suffix.
+pub const AUTH_ERROR_SIGNAL: &str = "auth error";
+pub const API_ERROR_SIGNAL: &str = "api error";
+/// 실거래 세션에서 전략이 숏 진입 신호를 냈지만 주문하지 않았다는 표시(세션의 "실거래 숏 허용"이 꺼져 있음).
+/// 신호 어휘 밖의 값이라 동작 분기에 쓰이지 않는다. 켜져 있을 때의 처리는 `services::real_short`.
+pub const SHORT_UNSUPPORTED_SIGNAL: &str = "short (미지원)";
+
+/// A strategy signal that `resolve_live_signal` collapsed to a no-op because
+/// the real position doesn't match the sim's virtual position (desync). The
+/// order path never sees these, so without an explicit notice they're silent —
+/// which is why an idle account gets buy-ready alerts but no sell alerts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwallowedSignal {
+    /// Idle account, sim wants to sell — nothing to sell.
+    SellWhileIdle,
+    /// Holding account, sim wants to buy — already in position.
+    BuyWhileHolding,
+}
+
+impl SwallowedSignal {
+    /// Distinct `last_signal` marker, doubling as the per-transition dedup key.
+    pub fn marker(self) -> &'static str {
+        match self {
+            SwallowedSignal::SellWhileIdle => "sell (미보유)",
+            SwallowedSignal::BuyWhileHolding => "buy (보유중)",
+        }
+    }
+
+    /// User-facing Discord alert body.
+    pub fn message(self, label: &str, market: &str) -> String {
+        match self {
+            SwallowedSignal::SellWhileIdle => format!(
+                "🔔 매도 신호 발생 — 보유 코인이 없어 미실행\n세션 {} ({})\n전략은 매도를 원하지만 실제 잔고가 없습니다 (시뮬 포지션과 불일치).",
+                label, market,
+            ),
+            SwallowedSignal::BuyWhileHolding => format!(
+                "🔔 매수 신호 발생 — 이미 보유 중이라 미실행\n세션 {} ({})\n전략은 매수를 원하지만 이미 포지션을 보유 중입니다.",
+                label, market,
+            ),
+        }
+    }
+}
+
+/// Detect a swallowed signal from the reconciled real position, the raw sim
+/// signal, and the resolved action. Returns `None` when the signal maps to a
+/// real action (handled by the order path) or is a genuine hold/ready.
+///
+/// The `final_signal` guard ensures we only fire for signals that were actually
+/// collapsed by `resolve_live_signal` — never double-notifying a case the order
+/// match already handled.
+pub fn detect_swallowed_signal(
+    position: i32,
+    sim_signal: &str,
+    final_signal: &str,
+) -> Option<SwallowedSignal> {
+    match (position, sim_signal) {
+        (0, "sell") | (0, "sell ready") if final_signal == "ready" => {
+            Some(SwallowedSignal::SellWhileIdle)
+        }
+        (1, "buy") | (1, "buy ready") if final_signal == "hold" => {
+            Some(SwallowedSignal::BuyWhileHolding)
+        }
+        _ => None,
+    }
 }
 
 /// Run one cycle for a single session. Loads the FULL history from local DB
@@ -156,23 +240,32 @@ pub async fn run_session_cycle(
         .map_err(|e| -> BoxErr { e.to_string().into() })?;
     let fee_rate = params.v3_fee_rate;
     for t in result.trades.iter() {
+        // 숏(V15-ML)은 자금의 `weight`만큼만 빌려 판다. 행의 side는 short(진입) / cover(청산)로 따로 둬서
+        // buy / sell로 집계하는 곳이 숏을 롱 거래로 세지 않게 한다.
+        let short = t.is_short();
         let rough_volume = if t.buy_price > 0.0 {
-            session.initial_capital / t.buy_price
+            session.initial_capital * t.weight / t.buy_price
         } else {
             0.0
         };
+        let (entry_side, exit_side) = if short { ("short", "cover") } else { ("buy", "sell") };
+        let pnl = if short {
+            t.pnl_pct * t.buy_price * rough_volume
+        } else {
+            (t.sell_price - t.buy_price) * rough_volume
+        };
         live_repo::insert_trade(
-            &conn, session.id, &t.buy_timestamp, "buy",
+            &conn, session.id, &t.buy_timestamp, entry_side,
             t.buy_price, rough_volume,
             t.buy_price * rough_volume * fee_rate,
             &t.buy_signal, None, None, false,
         ).map_err(|e| -> BoxErr { e.to_string().into() })?;
         live_repo::insert_trade(
-            &conn, session.id, &t.sell_timestamp, "sell",
+            &conn, session.id, &t.sell_timestamp, exit_side,
             t.sell_price, rough_volume,
             t.sell_price * rough_volume * fee_rate,
             &t.sell_signal,
-            Some((t.sell_price - t.buy_price) * rough_volume),
+            Some(pnl),
             Some(t.pnl_pct),
             false,
         ).map_err(|e| -> BoxErr { e.to_string().into() })?;
@@ -201,19 +294,44 @@ pub async fn run_session_cycle(
                 "buy", None, None, false,
             ).map_err(|e| -> BoxErr { e.to_string().into() })?;
         }
+    } else if result.last_position == -1 {
+        // 열린 숏도 같은 방식으로 진입 행만 남긴다.
+        let open_short_ts = result.signal_log.iter().rev()
+            .find(|e| e.signal_type == "short")
+            .map(|e| e.timestamp.clone());
+        if let Some(short_ts) = open_short_ts {
+            let price = result.last_buy_price;
+            let volume = open_short_volume(session.initial_capital, &params, price);
+            live_repo::insert_trade(
+                &conn, session.id, &short_ts, "short",
+                price, volume, price * volume * fee_rate,
+                "short", None, None, false,
+            ).map_err(|e| -> BoxErr { e.to_string().into() })?;
+        }
     }
 
     } // end of trade write block — conn dropped before real_reconcile_step.await
 
     // 4. Current position snapshot from result.last_*. real 모드에선 직후
     //    Upbit 잔고 reconcile 결과로 덮어씀.
-    let mut current_position: &str = if result.last_position == 1 { "holding" } else { "idle" };
-    let (mut cbp, mut cbv) = if result.last_position == 1 {
-        (Some(result.last_buy_price), Some(result.last_set_volume))
-    } else {
-        (None, None)
+    let mut current_position: &str = match result.last_position {
+        1 => "holding",
+        -1 => "short",
+        _ => "idle",
     };
-    let mut last_signal_str: String = result.last_signal_type.clone();
+    let (mut cbp, mut cbv) = match result.last_position {
+        1 => (Some(result.last_buy_price), Some(result.last_set_volume)),
+        -1 => (
+            Some(result.last_buy_price),
+            Some(open_short_volume(session.initial_capital, &params, result.last_buy_price)),
+        ),
+        _ => (None, None),
+    };
+    // `result.last_signal_type`은 전략이 채우는 **포지션 상태**("holding"/"idle")라
+    // 신호 어휘(ready/buy/hold/...)와 섞이면 안 된다. 6개 어휘로 정규화해 초기화 —
+    // 어떤 경로로 새어나가도 Signal 칸이 항상 신호 어휘를 유지한다.
+    let mut last_signal_str: String =
+        resolve_live_signal(last_signal_from_simulation(&result), result.last_position).to_string();
     // Equity = initial × ∏(1 + pnl_pct − 2·fee) over ALL closed trades
     // (since session.start_ts = preset.since_ts). This matches the preset's
     // backtest accumulation through "now". holding 중 미실현은 프런트엔드
@@ -222,9 +340,7 @@ pub async fn run_session_cycle(
     // live_return은 사용자가 Start 누른 시점(real_started_at) 이후의 trades만
     // 분리해 누적 — preset의 정적 baseline과 비교 가능한 동적 측정값.
     let fee = params.v3_fee_rate;
-    let equity = result.trades.iter().fold(session.initial_capital, |acc, t| {
-        acc * (1.0 + t.pnl_pct - 2.0 * fee)
-    });
+    let equity = result.trades.iter().fold(session.initial_capital, |acc, t| acc * t.net_factor(fee));
     let live_anchor = session.real_started_at.as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(&session.start_ts);
@@ -235,18 +351,31 @@ pub async fn run_session_cycle(
         .filter(|t| chrono::DateTime::parse_from_rfc3339(&t.sell_timestamp)
             .map(|dt| dt.with_timezone(&Utc) > live_anchor_ts)
             .unwrap_or(false))
-        .fold(1.0_f64, |acc, t| acc * (1.0 + t.pnl_pct - 2.0 * fee));
+        .fold(1.0_f64, |acc, t| acc * t.net_factor(fee));
     let live_return = (live_factor - 1.0) * 100.0;
 
     // 4b. Real 모드: Upbit 실 잔고로 reconcile + 레거시 알고리즘으로 신호 결정
     //     + 시장가 분할 주문 실행 (Phase 4A.4).
     //     키 누락이나 API 에러는 paper 흐름을 깨지 않고 stderr 로그만 남김.
     if session.mode == "real" {
-        if let Err(e) = real_reconcile_step(
-            db, &session, &data, &result,
+        match real_reconcile_step(
+            db, &session, &data, &result, &params,
             &mut current_position, &mut cbp, &mut cbv, &mut last_signal_str,
         ).await {
-            crate::live_log!("[realcycle] session={} reconcile error: {e}", session.id);
+            Err(e) => {
+                let es = e.to_string();
+                crate::live_log!("[realcycle] session={} reconcile error: {es}", session.id);
+                let auth = es.contains("no_authorization_ip") || es.contains("401");
+                // reconcile 실패 = 잔고 조회도 실주문도 못 한 cycle. 신호 칸에 직전
+                // 값이 남으면 "정상 동작 중"으로 오인되므로 명시적 마커를 남긴다.
+                // (SessionTable이 빨간색으로 렌더 — 어휘 밖 값이라 dedup 키로도 안전)
+                last_signal_str = if auth { AUTH_ERROR_SIGNAL } else { API_ERROR_SIGNAL }.to_string();
+                // 인증/IP 실패는 실주문도 같이 막혀 거래가 조용히 멈춘다 → 1회 알림.
+                if auth {
+                    notify_auth_failure_once(db, &session, &es).await;
+                }
+            }
+            Ok(()) => clear_auth_alert(session.id),
         }
     } else {
         // 4c. Paper 모드: 실주문은 없지만 signal_log 마지막 신호를 final_signal로
@@ -350,11 +479,56 @@ async fn cancel_session_wait_orders(
 ///      If final == "sell" → execute_split_sell (full coin balance).
 ///      Insert is_real=1 row into live_trades + update session position
 ///      from execution result.
+/// Send a one-shot "real trading halted by auth/IP failure" alert. Real
+/// reconcile and order execution share the same Upbit auth, so a 401
+/// `no_authorization_ip` means the session is silently not trading. Deduped
+/// per-session via `AUTH_ALERTED`; `clear_auth_alert` re-arms on recovery.
+async fn notify_auth_failure_once(
+    db: &Arc<Mutex<Connection>>,
+    session: &LiveSession,
+    err: &str,
+) {
+    {
+        let mut alerted = match AUTH_ALERTED.lock() {
+            Ok(a) => a,
+            Err(_) => return,
+        };
+        if alerted.contains(&session.id) {
+            return;
+        }
+        alerted.push(session.id);
+    } // guard dropped before any .await (MutexGuard is !Send)
+
+    let notifier = {
+        let conn = match db.lock() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        crate::notifications::manager::NotificationManager::from_db(&conn, session.user_id)
+            .with_account_label(session.account_label.as_deref())
+            .with_account_discord_webhook(session.account_discord_webhook.as_deref())
+    };
+    let msg = format!(
+        "🚨 실거래 인증 실패 — 거래가 중단되었습니다\n세션 {} ({})\n{}\nUpbit API 키의 허용 IP를 확인하세요.",
+        session.id, session.label, err
+    );
+    notifier.notify_alert(&msg).await;
+}
+
+/// Re-arm a session's auth-failure alert after a successful reconcile so a
+/// future outage notifies again.
+fn clear_auth_alert(session_id: i64) {
+    if let Ok(mut alerted) = AUTH_ALERTED.lock() {
+        alerted.retain(|&id| id != session_id);
+    }
+}
+
 async fn real_reconcile_step<'a>(
     db: &Arc<Mutex<Connection>>,
     session: &LiveSession,
     data: &[MarketData],
     result: &SimulationResult,
+    params: &TradingParameters,
     current_position: &mut &'a str,
     cbp: &mut Option<f64>,
     cbv: &mut Option<f64>,
@@ -397,10 +571,13 @@ async fn real_reconcile_step<'a>(
     }
 
     let currency = session.market.split('-').nth(1).unwrap_or("ETH");
-    let coin_balance = upbit.get_balance(currency).await
+    // Single /v1/accounts fetch → read both balances (was 2 calls). Halves the
+    // authenticated request count per reconcile, easing the exchange rate-limit
+    // (429) that surfaces as an opaque decode error at the day-boundary tick.
+    let balances = upbit.get_all_balances().await
         .map_err(|e| -> BoxErr { e.to_string().into() })?;
-    let krw_balance = upbit.get_balance("KRW").await
-        .map_err(|e| -> BoxErr { e.to_string().into() })?;
+    let coin_balance = crate::api::upbit::UpbitClient::balance_of(&balances, currency);
+    let krw_balance = crate::api::upbit::UpbitClient::balance_of(&balances, "KRW");
     let current_price = upbit.get_current_price(&session.market).await
         .map_err(|e| -> BoxErr { e.to_string().into() })?;
 
@@ -482,6 +659,33 @@ async fn real_reconcile_step<'a>(
             .with_account_discord_webhook(session.account_discord_webhook.as_deref())
     };
     let prev_signal = session.last_signal.clone().unwrap_or_default();
+
+    // ─── 실거래 숏 (코인빌리기) ───
+    // "실거래 숏 허용"이 켜진 세션만. 이 세션의 대여가 진행 중이거나 이번 봉에 숏 진입·청산을 했으면
+    // 그 결과를 기록하고 끝낸다 — 대여가 있는 동안에는 롱 주문을 내지 않는다(빌린 코인을 롱 보유로 보고
+    // 팔거나, 되산 코인을 매도 신호에 팔아 버리지 않게).
+    if session.real_short {
+        let cycle = crate::services::real_short::ShortCycle {
+            db,
+            upbit: &upbit,
+            notifier: &notifier,
+            session,
+            bar_ts: data.last().map(|m| m.candle.timestamp).unwrap_or_else(Utc::now),
+            krw_balance,
+            current_price,
+            sim_position: result.last_position,
+            enter: final_signal == "short",
+            short_size: crate::strategies::trend_band_v8::ShortTerms::of(params).size,
+            max_days: crate::services::real_short::loan_max_days(params.v15_short_max_days),
+        };
+        if let Some(o) = cycle.run().await? {
+            *current_position = o.position;
+            *cbp = o.price;
+            *cbv = o.volume;
+            *last_signal = o.signal;
+            return Ok(());
+        }
+    }
 
     match final_signal {
         "buy" if krw_balance > MIN_ORDER_KRW => {
@@ -719,10 +923,28 @@ async fn real_reconcile_step<'a>(
         }
         "buy" => {
             crate::live_log!("[realBUY skipped] insufficient KRW ({:.0} ≤ {:.0})", krw_balance, MIN_ORDER_KRW);
+            // 신호는 났지만 KRW 부족으로 미체결 — 전이 시 1회만 알림 (매시간 스팸 방지,
+            // ready 알림과 동일한 prev_signal dedup).
+            if prev_signal != "buy" {
+                let msg = format!(
+                    "🚫 매수 신호 발생 — KRW 부족으로 미체결\n세션 {} ({})\n보유 KRW {:.0} (최소 {:.0} 필요)",
+                    session.label, session.market, krw_balance, MIN_ORDER_KRW,
+                );
+                notifier.notify_alert(&msg).await;
+            }
         }
         "sell" => {
             crate::live_log!("[realSELL skipped] dust balance ({:.6} × {:.0} = {:.0} ≤ {:.0})",
                 coin_balance, current_price, coin_balance * current_price, MIN_ORDER_KRW);
+            // 신호는 났지만 코인 부족(dust)으로 미체결 — 전이 시 1회만 알림.
+            if prev_signal != "sell" {
+                let msg = format!(
+                    "🚫 매도 신호 발생 — 코인 부족으로 미체결\n세션 {} ({})\n보유 {} {:.8} (평가 {:.0}원, 최소 {:.0}원 필요)",
+                    session.label, session.market, currency, coin_balance,
+                    coin_balance * current_price, MIN_ORDER_KRW,
+                );
+                notifier.notify_alert(&msg).await;
+            }
         }
         // Ready signals: notify ONLY on first transition into the ready
         // state. session.last_signal (previous cycle's final) is the
@@ -739,13 +961,53 @@ async fn real_reconcile_step<'a>(
             crate::live_log!("[realcycle] notify SELL READY (transition from '{}')", prev_signal);
             notifier.notify_ready_embed(&session.market, "sell", current_price, Some(&session.label)).await;
         }
+        // 숏 진입 신호(V15-ML, 미보유 상태)인데 이 세션의 "실거래 숏 허용"이 꺼져 있다(켜져 있으면 위에서
+        // 처리하고 끝난다). 주문 없이 1회 알리기만 한다. 이후 봉의 신호는 "short hold" → final "ready"라
+        // 반복되지 않는다.
+        "short" => {
+            crate::live_log!("[realcycle] session={} short signal — no order (real_short off)", session.id);
+            if prev_signal != SHORT_UNSUPPORTED_SIGNAL {
+                let msg = format!(
+                    "🔻 숏 진입 신호 발생 — 이 세션은 실거래 숏 허용이 꺼져 있어 미실행\n세션 {} ({})\n현재가 {:.0}.",
+                    session.label, session.market, current_price,
+                );
+                notifier.notify_alert(&msg).await;
+            }
+        }
         _ => {} // hold / ready / repeated ready — no action
     }
+
+    // ─── Symmetric signal visibility for *swallowed* signals ───
+    //
+    // resolve_live_signal collapses a sim sell/sell-ready to "ready" when the
+    // real account is idle, and a sim buy/buy-ready to "hold" when holding.
+    // Those signals then hit the `_ => {}` arm above and notify NOTHING — while
+    // buy-ready DOES notify when idle (it survives resolve). The result is the
+    // asymmetry the user hit: with an idle account, every strategy SELL signal
+    // is invisible on Discord even though BUY-side signals aren't. This happens
+    // whenever the sim's virtual position and the real balance desync.
+    //
+    // Surface the swallowed signal once per transition so buy and sell notify
+    // symmetrically even when no order executes. Dedup key = a distinct marker
+    // stored in last_signal (SessionTable renders it as-is; nothing string-
+    // matches it, and resolve reads the sim signal, not this field).
+    let stored_signal: String = match detect_swallowed_signal(position_int, &sim_signal, final_signal) {
+        Some(sw) => {
+            let marker = sw.marker();
+            if prev_signal != marker {
+                crate::live_log!("[realcycle] notify swallowed {:?} (from '{}')", sw, prev_signal);
+                notifier.notify_alert(&sw.message(&session.label, &session.market)).await;
+            }
+            marker.to_string()
+        }
+        None if final_signal == "short" => SHORT_UNSUPPORTED_SIGNAL.to_string(),
+        None => final_signal.to_string(),
+    };
 
     *current_position = applied_status;
     *cbp = applied_buy_price;
     *cbv = applied_buy_volume;
-    *last_signal = final_signal.to_string();
+    *last_signal = stored_signal;
 
     Ok(())
 }
@@ -802,8 +1064,10 @@ async fn paper_notify_step(
     let sell_fired = prev_position == "holding" && new_position == "idle";
     let buy_ready_fired = final_signal == "buy ready" && prev_signal != "buy ready";
     let sell_ready_fired = final_signal == "sell ready" && prev_signal != "sell ready";
+    let short_fired = prev_position != "short" && new_position == "short";
+    let cover_fired = prev_position == "short" && new_position != "short";
 
-    if !(buy_fired || sell_fired || buy_ready_fired || sell_ready_fired) {
+    if !(buy_fired || sell_fired || buy_ready_fired || sell_ready_fired || short_fired || cover_fired) {
         return Ok(());
     }
 
@@ -868,6 +1132,25 @@ async fn paper_notify_step(
                 .notify_ready_embed(&session.market, "sell", current_price, Some(&session.label))
                 .await;
         }
+        if short_fired {
+            notifier
+                .notify_alert(&format!(
+                    "📄 PAPER 🔻 숏 진입 (빌려서 매도)\n세션 {} ({})\n진입가 {:.0}\n세션 수익 {:+.2}%",
+                    session.label, session.market, result.last_buy_price, session_pnl_pct,
+                ))
+                .await;
+        }
+        if cover_fired {
+            if let Some(t) = result.trades.iter().rev().find(|t| t.is_short()) {
+                notifier
+                    .notify_alert(&format!(
+                        "📄 PAPER 🔺 숏 청산 (되사서 상환)\n세션 {} ({})\n진입 {:.0} → 청산 {:.0}\n손익 {:+.2}% (자금 대비 {:+.2}%)\n세션 수익 {:+.2}%",
+                        session.label, session.market, t.buy_price, t.sell_price,
+                        t.pnl_pct * 100.0, t.pnl_pct * t.weight * 100.0, session_pnl_pct,
+                    ))
+                    .await;
+            }
+        }
     }
     Ok(())
 }
@@ -894,7 +1177,56 @@ mod tests {
         conn
     }
 
-    use super::weighted_avg_buy;
+    use super::{detect_swallowed_signal, weighted_avg_buy, SwallowedSignal};
+
+    // ─── detect_swallowed_signal ───
+    //
+    // Mirrors the resolve_live_signal matrix: a swallowed signal is exactly the
+    // (position, sim) pair that resolve collapses to a no-op. These are the
+    // cases the order path can't act on, so they must notify explicitly.
+
+    #[test]
+    fn swallowed_sell_when_idle() {
+        // idle + sim wants to sell → resolve gave "ready" → swallowed.
+        assert_eq!(detect_swallowed_signal(0, "sell", "ready"), Some(SwallowedSignal::SellWhileIdle));
+        assert_eq!(detect_swallowed_signal(0, "sell ready", "ready"), Some(SwallowedSignal::SellWhileIdle));
+    }
+
+    #[test]
+    fn swallowed_buy_when_holding() {
+        // holding + sim wants to buy → resolve gave "hold" → swallowed.
+        assert_eq!(detect_swallowed_signal(1, "buy", "hold"), Some(SwallowedSignal::BuyWhileHolding));
+        assert_eq!(detect_swallowed_signal(1, "buy ready", "hold"), Some(SwallowedSignal::BuyWhileHolding));
+    }
+
+    #[test]
+    fn not_swallowed_when_signal_maps_to_action() {
+        // idle + buy → resolve "buy" (order path handles + notifies): NOT swallowed.
+        assert_eq!(detect_swallowed_signal(0, "buy", "buy"), None);
+        // holding + sell → resolve "sell": NOT swallowed.
+        assert_eq!(detect_swallowed_signal(1, "sell", "sell"), None);
+        // idle + buy ready → resolve "buy ready" (already notifies): NOT swallowed.
+        assert_eq!(detect_swallowed_signal(0, "buy ready", "buy ready"), None);
+    }
+
+    #[test]
+    fn not_swallowed_on_genuine_hold_or_ready() {
+        // idle + hold/ready: nothing to surface.
+        assert_eq!(detect_swallowed_signal(0, "hold", "ready"), None);
+        assert_eq!(detect_swallowed_signal(0, "ready", "ready"), None);
+        // holding + hold: nothing to surface.
+        assert_eq!(detect_swallowed_signal(1, "hold", "hold"), None);
+    }
+
+    #[test]
+    fn swallowed_markers_are_distinct_and_stable() {
+        // Markers double as dedup keys — must be distinct and not collide with
+        // real final_signal values ("buy"/"sell"/"hold"/"ready"/"buy ready").
+        assert_ne!(SwallowedSignal::SellWhileIdle.marker(), SwallowedSignal::BuyWhileHolding.marker());
+        for m in [SwallowedSignal::SellWhileIdle.marker(), SwallowedSignal::BuyWhileHolding.marker()] {
+            assert!(!["buy", "sell", "hold", "ready", "buy ready", "sell ready"].contains(&m));
+        }
+    }
 
     /// Bug #2 회귀: 분할 매수의 평균진입가 누적. 이전엔 두 번째 booking이
     /// 첫 번째를 덮어써서 마지막 chunk 가격이 buy_price가 됐다.

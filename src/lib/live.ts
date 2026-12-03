@@ -1,6 +1,7 @@
 import type {
   Preset,
   LiveSession,
+  LendingPosition,
   LiveTrade,
   SignalEvent,
   CreateSessionArgs,
@@ -34,6 +35,12 @@ export const createSession = (args: CreateSessionArgs): Promise<number> =>
 /// Update or clear a session's BUY cap (KRW). Pass null to clear (full balance).
 export const setSessionOrderCap = (id: number, max_order_krw: number | null): Promise<void> =>
   invoke("set_session_order_cap", { id, maxOrderKrw: max_order_krw });
+
+/// 실거래 숏 허용 스위치와 숏 금액 상한(KRW, null = 상한 없음). 꺼도 이미 열린 대여는 자동 청산되지 않는다.
+export const setSessionRealShort = (id: number, enabled: boolean, max_short_krw: number | null): Promise<void> =>
+  invoke("set_session_real_short", { id, enabled, maxShortKrw: max_short_krw });
+/// 세션이 만든 코인빌리기 대여 중 끝나지 않은 것 (만기·LTV 표시, 정지 경고용).
+export const listOpenLendings = (): Promise<LendingPosition[]> => invoke("list_open_lendings");
 
 /// paper 세션 Discord 알림 토글. real 세션에 호출해도 무해(알림 정책상 효과 없음).
 /// (Deprecated) 016 boolean — 새 UI는 setSessionNotifyAccountIds 사용.
@@ -87,6 +94,12 @@ export const listSessionTrades = (sessionId: number): Promise<LiveTrade[]> =>
 /// each cycle so it always matches the trades in live_trades.
 export const getSessionSignalLog = (sessionId: number): Promise<SignalEvent[]> =>
   invoke("get_session_signal_log", { sessionId });
+
+/// 최근 live 로그(오래된 것부터). 오늘자 파일 tail을 읽고, 200줄에 못 미치면
+/// 어제 파일 끝을 이어 붙인다. `live:log` 스트림은 구독 이후 줄만 주기 때문에
+/// 패널이 탭 이동·재시작을 넘겨 살아남으려면 이 시딩이 필요하다.
+export const getRecentLiveLogs = (limit: number): Promise<string[]> =>
+  invoke("get_recent_live_logs", { limit });
 
 // ─── Upbit Accounts ───
 export const listUpbitAccounts = (): Promise<UpbitAccount[]> =>

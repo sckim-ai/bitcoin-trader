@@ -305,6 +305,8 @@ impl Strategy for HybridAdaptiveV6Strategy {
                             sell_signal: "v6_sell".into(),
                             buy_timestamp: data[buy_index].candle.timestamp.to_rfc3339(),
                             sell_timestamp: current.candle.timestamp.to_rfc3339(),
+                            side: "long".into(),
+                            weight: 1.0,
                         });
                         result.sell_signals += 1;
 

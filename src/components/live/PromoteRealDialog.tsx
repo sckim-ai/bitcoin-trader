@@ -6,9 +6,12 @@ import { listUpbitAccounts } from "../../lib/live";
 
 interface Props {
   session: LiveSession;
+  /** 프리셋이 숏 신호를 내는 전략(V15-ML)인가. 그럴 때만 "실거래 숏 허용"을 보여 준다. */
+  shortCapable?: boolean;
   onClose: () => void;
-  /** Receives the selected account id so the caller can call toggleSessionMode(id, 'real', accountId). */
-  onConfirm: (accountId: number) => Promise<void>;
+  /** Receives the selected account id so the caller can call toggleSessionMode(id, 'real', accountId).
+   *  `realShort` / `maxShortKrw`는 실거래 숏 허용 스위치와 숏 금액 상한(null = 상한 없음). */
+  onConfirm: (accountId: number, realShort: boolean, maxShortKrw: number | null) => Promise<void>;
 }
 
 /**
@@ -20,13 +23,16 @@ interface Props {
  * disabled. If this session was previously real on some account, that account
  * is the default selection (preserved across paper↔real toggling).
  */
-export default function PromoteRealDialog({ session, onClose, onConfirm }: Props) {
+export default function PromoteRealDialog({ session, shortCapable = false, onClose, onConfirm }: Props) {
   const [accounts, setAccounts] = useState<UpbitAccount[]>([]);
   const [accountId, setAccountId] = useState<number | null>(
     session.upbit_account_id ?? null,
   );
   const [loadingAccounts, setLoadingAccounts] = useState(true);
   const [acknowledged, setAcknowledged] = useState(false);
+  // 실거래 숏: 기본 꺼짐. 처음 켤 때의 상한은 검증용 소액(3만 원).
+  const [realShort, setRealShort] = useState(shortCapable && (session.real_short ?? false));
+  const [shortCap, setShortCap] = useState(String(session.max_short_krw ?? 30000));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -50,7 +56,8 @@ export default function PromoteRealDialog({ session, onClose, onConfirm }: Props
     setSubmitting(true);
     setError(null);
     try {
-      await onConfirm(accountId);
+      const cap = Number(shortCap);
+      await onConfirm(accountId, realShort, realShort && cap > 0 ? cap : null);
       onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -141,6 +148,46 @@ export default function PromoteRealDialog({ session, onClose, onConfirm }: Props
             동일 계정에서는 실거래 세션 1개만 동시 운용 가능합니다. (계정별 부분 유니크 인덱스로 강제)
           </p>
         </div>
+
+        {shortCapable && (
+          <div className="border border-zinc-700 rounded-lg p-3 space-y-2 text-xs">
+            <label className="flex items-start gap-2 text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={realShort}
+                onChange={(e) => setRealShort(e.target.checked)}
+                className="mt-0.5 accent-rose-500 cursor-pointer"
+              />
+              <span>
+                <span className="font-medium">실거래 숏 허용 (코인빌리기)</span>
+                <span className="block text-zinc-500 mt-0.5">
+                  숏 신호에 ETH를 실제로 빌려서 팔고, 청산 신호에 되사서 갚습니다. 꺼 두면 숏 신호는 알림만 옵니다.
+                </span>
+              </span>
+            </label>
+            {realShort && (
+              <>
+                <div className="flex items-center gap-2">
+                  <span className="text-zinc-500 shrink-0">숏 금액 상한 (KRW)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={10000}
+                    value={shortCap}
+                    onChange={(e) => setShortCap(e.target.value)}
+                    className="w-32 bg-zinc-800 border border-zinc-700 rounded px-2 py-1 text-right font-data text-zinc-200"
+                  />
+                  <span className="text-zinc-600">0 = 상한 없음 (KRW 잔고 × 숏 규모)</span>
+                </div>
+                <p className="text-zinc-500 leading-relaxed">
+                  담보는 KRW로 빌리는 금액의 1 / 0.6을 겁니다. LTV 80% 이상이거나 대여 28일째면 신호와 무관하게
+                  청산합니다. 대여가 열려 있는 동안에는 롱 주문을 내지 않습니다. 세션을 정지해도 대여는 자동으로
+                  청산되지 않습니다.
+                </p>
+              </>
+            )}
+          </div>
+        )}
 
         <label className="flex items-start gap-2 text-xs text-zinc-300 cursor-pointer">
           <input

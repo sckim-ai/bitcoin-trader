@@ -116,6 +116,48 @@ pub fn initialize(db_path: &Path) -> Result<Connection> {
             return Err(e);
         }
     }
+    let schema_v18 = include_str!("../../migrations/018_trade_account.sql");
+    if let Err(e) = conn.execute_batch(schema_v18) {
+        let msg = e.to_string();
+        if !msg.contains("duplicate column") && !msg.contains("already exists") {
+            return Err(e);
+        }
+    }
+    let schema_v19 = include_str!("../../migrations/019_day_psy_closed_candle.sql");
+    if let Err(e) = conn.execute_batch(schema_v19) {
+        let msg = e.to_string();
+        if !msg.contains("duplicate column") && !msg.contains("already exists") {
+            return Err(e);
+        }
+    }
+    let schema_v20 = include_str!("../../migrations/020_walkforward.sql");
+    if let Err(e) = conn.execute_batch(schema_v20) {
+        let msg = e.to_string();
+        if !msg.contains("duplicate column") && !msg.contains("already exists") {
+            return Err(e);
+        }
+    }
+    let schema_v21 = include_str!("../../migrations/021_ml_signals.sql");
+    if let Err(e) = conn.execute_batch(schema_v21) {
+        let msg = e.to_string();
+        if !msg.contains("duplicate column") && !msg.contains("already exists") {
+            return Err(e);
+        }
+    }
+    let schema_v22 = include_str!("../../migrations/022_ml_short_signal.sql");
+    if let Err(e) = conn.execute_batch(schema_v22) {
+        let msg = e.to_string();
+        if !msg.contains("duplicate column") && !msg.contains("already exists") {
+            return Err(e);
+        }
+    }
+    let schema_v23 = include_str!("../../migrations/023_real_short.sql");
+    if let Err(e) = conn.execute_batch(schema_v23) {
+        let msg = e.to_string();
+        if !msg.contains("duplicate column") && !msg.contains("already exists") {
+            return Err(e);
+        }
+    }
     // Backfill best_return cache for pre-migration runs so the listing
     // query works uniformly. Idempotent: only touches NULL rows.
     conn.execute(

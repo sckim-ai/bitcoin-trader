@@ -88,7 +88,7 @@ export default function SignalLaneChart({ sessions, tradesBySession, onChartRead
         time: isoToUtcSec(t.ts) as UTCTimestamp,
         position: "inBar",
         color,
-        shape: t.side === "buy" ? "circle" : "square",
+        shape: t.side === "buy" || t.side === "cover" ? "circle" : "square",
         text: `${session.label}:${t.side}`,
         size: 1,
       }));

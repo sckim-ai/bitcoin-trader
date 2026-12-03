@@ -8,6 +8,10 @@ import type {
   PositionInfo,
   AutoTradeStatus,
   UpdateResult,
+  PeriodReport,
+  WalkforwardConfig,
+  WalkforwardRunSummary,
+  WalkforwardRunDetail,
 } from "../types";
 
 const isTauri = "__TAURI_INTERNALS__" in window;
@@ -18,6 +22,18 @@ const API_BASE = "http://localhost:3741";
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke(cmd, args);
+}
+
+// 세션 만료/무효 처리. 토큰을 가진 요청이 401을 받으면(=세션이 죽음) 저장된
+// 인증 정보를 지우고 리로드해 로그인 화면으로 자연 복귀시킨다. 여러 동시 요청이
+// 동시에 401을 받아도 한 번만 처리되도록 플래그로 가드한다.
+let authFailureHandled = false;
+function handleAuthFailure() {
+  if (authFailureHandled) return;
+  authFailureHandled = true;
+  localStorage.removeItem("auth_token");
+  localStorage.removeItem("auth_user");
+  window.location.reload();
 }
 
 async function httpGet<T>(path: string, params?: Record<string, string>): Promise<T> {
@@ -32,7 +48,12 @@ async function httpGet<T>(path: string, params?: Record<string, string>): Promis
   if (token) headers["Authorization"] = `Bearer ${token}`;
 
   const res = await fetch(url.toString(), { headers });
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  if (!res.ok) {
+    // 토큰을 보냈는데 401 → 만료된 세션. 로그인 요청(토큰 없음)은 제외하여
+    // "잘못된 자격증명" 에러가 호출자에게 정상 전달되게 한다.
+    if (res.status === 401 && token) handleAuthFailure();
+    throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  }
   return res.json();
 }
 
@@ -46,7 +67,10 @@ async function httpPost<T>(path: string, body: unknown): Promise<T> {
     headers,
     body: JSON.stringify(body),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  if (!res.ok) {
+    if (res.status === 401 && token) handleAuthFailure();
+    throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  }
   return res.json();
 }
 
@@ -79,9 +103,10 @@ export async function getCandles(
 
 export async function getMarketData(
   market: string,
-  timeframe: string
+  timeframe: string,
+  since?: string | null
 ): Promise<MarketData[]> {
-  if (isTauri) return tauriInvoke("get_market_data", { market, timeframe });
+  if (isTauri) return tauriInvoke("get_market_data", { market, timeframe, since: since ?? null });
   // PWA: build from candles (no server-side indicator endpoint yet)
   throw new Error("Market data with indicators is only available in desktop mode");
 }
@@ -111,6 +136,28 @@ export async function runSimulation(
     since: since ?? null,
     until: until ?? null,
   });
+}
+
+export async function simulatePeriods(
+  strategyKey: string,
+  market: string,
+  timeframe: string,
+  params: Record<string, number>,
+  since: string | null | undefined,
+  until: string | null | undefined,
+  granularity: "month" | "quarter" | "half" | "year"
+): Promise<PeriodReport> {
+  if (isTauri)
+    return tauriInvoke("simulate_periods", {
+      strategyKey,
+      market,
+      timeframe,
+      params,
+      since: since ?? null,
+      until: until ?? null,
+      granularity,
+    });
+  throw new Error("Period analysis is only available in desktop mode");
 }
 
 export async function listStrategies(market?: string): Promise<StrategyInfo[]> {
@@ -162,7 +209,9 @@ export interface OptimizationRunSummary {
   best_return: number | null;
 }
 
-export async function listOptimizationRuns(limit = 50): Promise<OptimizationRunSummary[]> {
+export async function listOptimizationRuns(
+  limit: number | null = 50,
+): Promise<OptimizationRunSummary[]> {
   if (isTauri) return tauriInvoke("list_optimization_runs", { limit });
   throw new Error("Optimization is only available in desktop mode");
 }
@@ -189,6 +238,42 @@ export async function deleteOptimizationRun(runId: number): Promise<void> {
   throw new Error("Optimization is only available in desktop mode");
 }
 
+export interface HoldoutMetrics {
+  total_return: number;
+  win_rate: number;
+  total_trades: number;
+  max_drawdown: number;
+  /** 파라미터 ±5% 섭동 이웃 8개의 같은 구간 수익률 평균 / 최저 */
+  robust_mean_return: number;
+  robust_min_return: number;
+}
+
+/// Re-backtest a batch of optimization solutions on a holdout (out-of-sample)
+/// window. Results come back in the same order as `solutions` so the UI can
+/// align them with the displayed Pareto front by index. The holdout window
+/// never touches the optimization itself — pure post-hoc evaluation.
+export async function evaluateHoldout(
+  strategyKey: string,
+  market: string,
+  timeframe: string,
+  since: string | null,
+  until: string | null,
+  solutions: Record<string, number>[],
+  slippage: number,
+): Promise<HoldoutMetrics[]> {
+  if (isTauri)
+    return tauriInvoke("evaluate_holdout", {
+      strategyKey,
+      market,
+      timeframe,
+      since,
+      until,
+      solutions,
+      slippage,
+    });
+  throw new Error("Optimization is only available in desktop mode");
+}
+
 // Tauri event subscriptions (Tauri-only; web bypasses via HTTP polling).
 export async function onOptimizationEvent<T>(event: string, handler: (payload: T) => void): Promise<() => void> {
   if (!isTauri) return () => {};
@@ -196,6 +281,31 @@ export async function onOptimizationEvent<T>(event: string, handler: (payload: T
   const unlisten = await listen<T>(event, (e) => handler(e.payload));
   return unlisten;
 }
+
+// --- Walk-forward validation (desktop only) ---
+// Returns `run_id` immediately; progress arrives as `wf:progress`, completion as `wf:done`.
+export async function startWalkforward(config: WalkforwardConfig): Promise<number> {
+  if (isTauri) return tauriInvoke("start_walkforward", { config });
+  throw new Error("Walk-forward validation is only available in desktop mode");
+}
+
+export async function cancelWalkforward(): Promise<boolean> {
+  if (isTauri) return tauriInvoke("cancel_walkforward");
+  throw new Error("Walk-forward validation is only available in desktop mode");
+}
+
+export async function listWalkforwardRuns(): Promise<WalkforwardRunSummary[]> {
+  if (isTauri) return tauriInvoke("list_walkforward_runs");
+  throw new Error("Walk-forward validation is only available in desktop mode");
+}
+
+export async function getWalkforwardRun(id: number): Promise<WalkforwardRunDetail> {
+  if (isTauri) return tauriInvoke("get_walkforward_run", { id });
+  throw new Error("Walk-forward validation is only available in desktop mode");
+}
+
+/** `wf:progress` → WalkforwardProgressEvent, `wf:done` → WalkforwardDoneEvent */
+export const onWalkforwardEvent = onOptimizationEvent;
 
 export async function getCurrentPrice(market: string): Promise<number> {
   if (isTauri) return tauriInvoke("get_current_price", { market });
@@ -321,6 +431,43 @@ export async function testUpbitConnection(): Promise<number> {
   throw new Error("Upbit key management is desktop-only");
 }
 
+/**
+ * 업비트 API 키 "허용 IP"에 등록해야 하는 공인 IP.
+ * 데스크톱/서버 어느 쪽이든 **백엔드가** 조회한다 — 브라우저에서 직접 조회하면
+ * PWA 접속자 본인의 IP가 나와서 등록해야 할 값과 달라지기 때문.
+ */
+export async function getPublicIp(): Promise<string> {
+  if (isTauri) return tauriInvoke("get_public_ip");
+  const { ip } = await httpGet<{ ip: string }>("/api/public-ip");
+  return ip;
+}
+
+// --- Egress proxy (Upbit 허용 IP 고정용) ---
+
+export interface ProxyStatus {
+  configured: boolean;
+  /** 비밀번호가 가려진 표시용 URL. 미설정이면 null. */
+  masked_url: string | null;
+  /** "keyring" | "env" | "none" */
+  source: string;
+}
+
+export async function getProxyStatus(): Promise<ProxyStatus> {
+  if (isTauri) return tauriInvoke("get_proxy_status");
+  return httpGet<ProxyStatus>("/api/proxy");
+}
+
+/**
+ * 프록시 주소를 저장한다. 저장 전에 실제로 그 프록시를 통해 나가보고,
+ * 성공했을 때만 keyring에 기록한다 — 반환값은 프록시를 거쳐 나간 공인 IP
+ * (= Upbit "허용 IP"에 등록할 값). 빈 문자열을 넘기면 설정을 해제하고 null.
+ */
+export async function saveProxyUrl(url: string): Promise<string | null> {
+  if (isTauri) return tauriInvoke("save_proxy_url", { url });
+  const r = await httpPost<{ egress_ip: string | null }>("/api/proxy", { url });
+  return r.egress_ip;
+}
+
 // --- Manual market order (post-4A user trigger) ---
 
 export interface ManualOrderArgs {
@@ -353,7 +500,12 @@ export async function manualMarketOrder(args: ManualOrderArgs): Promise<ManualOr
 
 // --- Trading history (Phase 4C) ---
 
+/** 계정 미지정(NULL) 거래만 보기 위한 센티널. upbit_accounts.id는 1부터 시작. */
+export const UNASSIGNED_ACCOUNT = 0;
+
 export interface HistoryFilter {
+  /** Upbit 계정 id. `UNASSIGNED_ACCOUNT`면 계정 없이 기록된 거래만. */
+  account_id?: number;
   session_id?: number;
   /** RFC3339 or YYYY-MM-DD prefix; inclusive lower bound. */
   since?: string;
@@ -373,6 +525,8 @@ export interface HistoryTrade {
   pnl: number | null;
   pnl_pct: number | null;
   is_real: boolean;
+  /** 거래 시점의 계정 스냅샷. null = 계정 없이 real 전환된 구버전 세션. */
+  upbit_account_id: number | null;
 }
 
 export interface DailyBucket {

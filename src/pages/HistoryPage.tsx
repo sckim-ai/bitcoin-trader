@@ -7,12 +7,13 @@ import {
   listRealTrades,
   realPnlSummary,
   exportRealTradesCsv,
+  UNASSIGNED_ACCOUNT,
   type HistoryFilter,
   type HistoryTrade,
   type DailyBucket,
 } from "../lib/api";
-import { listSessions } from "../lib/live";
-import type { LiveSession } from "../types";
+import { listSessions, listUpbitAccounts } from "../lib/live";
+import type { LiveSession, UpbitAccount } from "../types";
 
 /// 90일 전 날짜 (YYYY-MM-DD).
 const ninetyDaysAgo = (): string => {
@@ -50,13 +51,21 @@ function formatSignal(signal: string): string {
   }
 }
 
+/// 세션이 선택한 계정에 속하는지. `all`이면 전부 통과.
+/// 계정 필터가 UI 상태(number | "all")라 백엔드 센티널과 같은 규칙을 여기서도 쓴다.
+const sessionMatchesAccount = (s: LiveSession, acc: number | "all"): boolean =>
+  acc === "all" ||
+  (acc === UNASSIGNED_ACCOUNT ? s.upbit_account_id == null : s.upbit_account_id === acc);
+
 export default function HistoryPage() {
   const [since, setSince] = useState(ninetyDaysAgo);
   const [until, setUntil] = useState<string>("");
+  const [accountFilter, setAccountFilter] = useState<number | "all">("all");
   const [sessionFilter, setSessionFilter] = useState<number | "all">("all");
   const [trades, setTrades] = useState<HistoryTrade[]>([]);
   const [daily, setDaily] = useState<DailyBucket[]>([]);
   const [sessions, setSessions] = useState<LiveSession[]>([]);
+  const [accounts, setAccounts] = useState<UpbitAccount[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -67,27 +76,38 @@ export default function HistoryPage() {
     return m;
   }, [sessions]);
 
+  /// account_id → label. 백엔드는 거래에 계정 id만 실어 보내고(CSV만 예외),
+  /// 라벨 매핑은 sessionLabel과 같은 방식으로 프론트에서 처리한다.
+  const accountLabel = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const a of accounts) m.set(a.id, a.label);
+    return m;
+  }, [accounts]);
+
   const filter: HistoryFilter = useMemo(
     () => ({
+      account_id: accountFilter === "all" ? undefined : accountFilter,
       session_id: sessionFilter === "all" ? undefined : sessionFilter,
       since: since || undefined,
       until: until || undefined,
     }),
-    [sessionFilter, since, until],
+    [accountFilter, sessionFilter, since, until],
   );
 
   const reload = async () => {
     setLoading(true);
     setError(null);
     try {
-      const [t, d, s] = await Promise.all([
+      const [t, d, s, a] = await Promise.all([
         listRealTrades(filter),
         realPnlSummary(filter),
         listSessions(),
+        listUpbitAccounts(),
       ]);
       setTrades(t);
       setDaily(d);
       setSessions(s);
+      setAccounts(a);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -184,9 +204,21 @@ export default function HistoryPage() {
   // Real-mode sessions only (REAL or formerly REAL — paper sessions don't
   // produce is_real=1 trades). Show ALL sessions in the filter for
   // completeness, but mark current real with an asterisk.
+  // 계정이 선택돼 있으면 그 계정 세션만 남긴다 — 다른 계정 세션을 고르면
+  // account AND session이 서로 배타적이라 결과가 항상 0건이 되기 때문.
   const filterSessionOptions = sessions
-    .slice()
+    .filter((s) => sessionMatchesAccount(s, accountFilter))
     .sort((a, b) => a.id - b.id);
+
+  // 계정을 바꿀 때 선택 중이던 세션이 그 계정 소속이 아니면 세션 필터를 해제한다.
+  const handleAccountChange = (value: string) => {
+    const next = value === "all" ? "all" : Number(value);
+    setAccountFilter(next);
+    if (sessionFilter !== "all") {
+      const cur = sessions.find((s) => s.id === sessionFilter);
+      if (!cur || !sessionMatchesAccount(cur, next)) setSessionFilter("all");
+    }
+  };
 
   return (
     <div className="space-y-4 animate-fade-in">
@@ -211,6 +243,21 @@ export default function HistoryPage() {
               onChange={(e) => setUntil(e.target.value)}
               placeholder="(open)"
             />
+          </div>
+          <div>
+            <label className="block text-xs text-zinc-500 mb-1">Account</label>
+            <select
+              value={accountFilter}
+              onChange={(e) => handleAccountChange(e.target.value)}
+              className="bg-zinc-800 border border-zinc-700 rounded-md px-3 py-2 text-sm text-zinc-200"
+            >
+              <option value="all">All</option>
+              {accounts.map((a) => (
+                <option key={a.id} value={a.id}>{a.label}</option>
+              ))}
+              {/* 계정 없이 real로 전환된 구버전 세션의 거래 — 평소엔 0건. */}
+              <option value={UNASSIGNED_ACCOUNT}>(미지정)</option>
+            </select>
           </div>
           <div>
             <label className="block text-xs text-zinc-500 mb-1">Session</label>
@@ -335,6 +382,7 @@ export default function HistoryPage() {
                 <thead className="text-zinc-500 sticky top-0 bg-zinc-950">
                   <tr className="border-b border-zinc-800">
                     <th className="text-left py-2">Time (KST)</th>
+                    <th className="text-left">Account</th>
                     <th className="text-left">Session</th>
                     <th className="text-left">Side</th>
                     <th className="text-right">Price</th>
@@ -349,6 +397,12 @@ export default function HistoryPage() {
                   {trades.map((t) => (
                     <tr key={t.id} className="border-b border-zinc-900 hover:bg-zinc-900/40">
                       <td className="py-1 font-data text-zinc-300 whitespace-nowrap">{formatKst(t.ts)}</td>
+                      <td className="text-zinc-400 whitespace-nowrap">
+                        {t.upbit_account_id == null
+                          ? <span className="text-zinc-700">(미지정)</span>
+                          : accountLabel.get(t.upbit_account_id)
+                            ?? <span className="text-zinc-700">#{t.upbit_account_id} (deleted)</span>}
+                      </td>
                       <td className="text-zinc-400 whitespace-nowrap">
                         <span className="text-zinc-600">#{t.session_id}</span>{" "}
                         {sessionLabel.get(t.session_id) ?? <span className="text-zinc-700">(deleted)</span>}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "../components/ui/Button";
 import { Card, CardContent, CardHeader } from "../components/ui/Card";
 import { Badge } from "../components/ui/Badge";
@@ -12,11 +12,16 @@ import { NotifyChannelsDialog } from "../components/live/NotifyChannelsDialog";
 import PendingOrdersWidget from "../components/live/PendingOrdersWidget";
 import ManualOrderCard from "../components/live/ManualOrderCard";
 import LiveKpiBar from "../components/live/LiveKpiBar";
-import CandleChart from "../components/live/CandleChart";
+import CandleChart, { type MlLevels } from "../components/live/CandleChart";
 import { colorFor } from "../components/live/charts/sessionPalette";
-import type { LiveSession, LiveTrade, MarketData } from "../types";
+import type { LendingPosition, LiveSession, LiveTrade, MarketData } from "../types";
+import { listOpenLendings, setSessionRealShort } from "../lib/live";
 import { useLiveTradingStore } from "../stores/liveTradingStore";
 import { runSimulation } from "../lib/api";
+
+const DAY_MS = 86_400_000;
+/** 창 시작보다 이만큼 앞서 조회해 SMA60·BB가 첫 봉부터 채워지게 한다. 화면에는 `cutoffMs` 이후만 나간다. */
+const WARMUP_MS = 5 * DAY_MS;
 
 const defaultRangeStart = (): string => {
   const d = new Date();
@@ -40,6 +45,33 @@ export default function LiveTradingPage() {
   const [promoteTarget, setPromoteTarget] = useState<LiveSession | null>(null);
   const [notifyTarget, setNotifyTarget] = useState<LiveSession | null>(null);
   const [killBusy, setKillBusy] = useState(false);
+  // 세션이 만든 코인빌리기 대여 중 끝나지 않은 것. 세션 목록이 갱신될 때(사이클 뒤) 같이 다시 읽는다.
+  const [lendings, setLendings] = useState<LendingPosition[]>([]);
+  useEffect(() => {
+    listOpenLendings().then(setLendings).catch(() => setLendings([]));
+  }, [sessions]);
+  /** 열린 대여가 있는 세션을 멈추거나 paper로 돌리면 그 대여를 관리할 주체가 없어진다 — 먼저 묻는다. */
+  const confirmLeavingLoan = async (id: number, action: string): Promise<boolean> => {
+    const loan = lendings.find((l) => l.session_id === id);
+    if (!loan) return true;
+    return confirmDialog({
+      title: `열린 코인빌리기 대여가 있습니다 — ${action}`,
+      severity: "danger",
+      confirmLabel: action,
+      body: (
+        <div className="space-y-2">
+          <p>
+            세션 <Badge variant="amber">#{id}</Badge> 이(가) 빌린{" "}
+            <span className="font-data">{loan.borrowed_volume} {loan.currency}</span> 대여가 아직 열려 있습니다.
+          </p>
+          <p className="text-xs text-rose-300">
+            {action}해도 대여는 자동으로 청산되지 않습니다. 만기({loan.expire_at?.slice(0, 10) ?? "?"})가 지나면
+            강제청산(수수료 1%)됩니다. 세션을 다시 실행하거나 업비트 앱에서 직접 상환하세요.
+          </p>
+        </div>
+      ),
+    });
+  };
   const setSessionNotifyAccountIds = useLiveTradingStore((s) => s.setSessionNotifyAccountIds);
 
   const realSessionCount = useMemo(
@@ -68,6 +100,11 @@ export default function LiveTradingPage() {
           <p className="text-xs text-zinc-500">
             ⚠ 미체결 주문은 별도로 취소되지 않습니다 (Phase 4A.5 예정).
           </p>
+          {lendings.length > 0 && (
+            <p className="text-xs text-rose-300">
+              ⚠ 열린 코인빌리기 대여 {lendings.length}건은 자동으로 청산되지 않습니다. 업비트 앱에서 직접 상환하세요.
+            </p>
+          )}
         </div>
       ),
     });
@@ -100,6 +137,7 @@ export default function LiveTradingPage() {
       ),
     });
     if (!ok) return;
+    if (!(await confirmLeavingLoan(id, "되돌리기"))) return;
     try {
       await toggleSessionMode(id, "paper");
     } catch (e) {
@@ -107,10 +145,13 @@ export default function LiveTradingPage() {
     }
   };
 
-  // Single source of truth for the chart window. Data is filtered to this
-  // start before rendering so the chart's auto-fit lands on the user's
-  // chosen range.
+  // Single source of truth for the chart window: the store fetches from this
+  // start, and the chart moves it further back when the user drags or zooms
+  // past the left edge.
   const [rangeStart, setRangeStart] = useState<string>(defaultRangeStart);
+  // 마지막 `rangeStart` 변경이 왼쪽 자동 확장이었는지. 그동안은 차트가 보던 위치를 유지하고,
+  // 사용자가 From을 직접 고치면 새 창에 맞춘다.
+  const [rangeAuto, setRangeAuto] = useState(false);
 
   // Which session's signal log to render in the strip chart.
   const [stripSessionId, setStripSessionId] = useState<number | null>(null);
@@ -198,11 +239,48 @@ export default function LiveTradingPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stripSessionId, rangeStart]);
 
+  // Signal session이 V15-ML이면 그 프리셋의 진입·청산 기준을 차트에 넘긴다.
+  // 엔진과 같은 보정을 적용한다: 청산 기준이 진입 기준보다 높으면 진입 기준으로 쓴다.
+  const mlLevels = useMemo<MlLevels | null>(() => {
+    const session = sessions.find((s) => s.id === stripSessionId);
+    const preset = session && presets.find((p) => p.id === session.preset_id);
+    if (!preset || preset.strategy_key !== "V15-ML") return null;
+    try {
+      const q = JSON.parse(preset.params_json) as Record<string, number | undefined>;
+      const longIn = q.v15_in ?? 0.6;
+      const shortIn = q.v15_short_in ?? 1.0;
+      return {
+        longIn,
+        longOut: Math.min(q.v15_out ?? 0.4, longIn),
+        shortOn: (q.v15_short ?? 0) >= 0.5 && (q.v15_short_size ?? 0.5) > 0,
+        shortIn,
+        shortOut: Math.min(q.v15_short_out ?? 0.8, shortIn),
+      };
+    } catch {
+      return null;
+    }
+  }, [sessions, presets, stripSessionId]);
+
   // Derived: market data and trades scoped to the visible window.
   const cutoffMs = useMemo(
     () => new Date(rangeStart + "T00:00:00Z").getTime(),
     [rangeStart],
   );
+  // 창(From ~ 현재)만 조회한다. 창이 바뀔 때마다 통째로 다시 읽는다(DB 조회만, Upbit 동기화 없음).
+  useEffect(() => {
+    loadMarketData(new Date(cutoffMs - WARMUP_MS).toISOString().slice(0, 10));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cutoffMs]);
+  // 로드된 첫 봉이 창 시작보다 앞서 있어야(워밍업 구간) 더 과거가 있다는 뜻이다.
+  // 조회 중이거나 DB의 처음에 닿았으면 false라서 확장이 겹쳐 일어나지 않는다.
+  const canExtend = !!marketData?.length
+    && new Date(marketData[0].candle.timestamp).getTime() < cutoffMs;
+  // 차트 왼쪽 끝을 지나면 창을 2배(최소 30일)로 넓힌다: 3 → 6 → 12개월 …
+  const extendRange = useCallback(() => {
+    const span = Math.max(Date.now() - cutoffMs, 30 * DAY_MS);
+    setRangeStart(new Date(cutoffMs - span).toISOString().slice(0, 10));
+    setRangeAuto(true);
+  }, [cutoffMs]);
   const visibleMarketData = useMemo<MarketData[]>(() => {
     if (!marketData) return [];
     return marketData.filter((m) => new Date(m.candle.timestamp).getTime() >= cutoffMs);
@@ -228,7 +306,12 @@ export default function LiveTradingPage() {
               <input
                 type="date"
                 value={rangeStart}
-                onChange={(e) => setRangeStart(e.target.value)}
+                onChange={(e) => {
+                  // 입력을 지우면 빈 문자열이 온다 — 창을 잃지 않도록 무시.
+                  if (!e.target.value) return;
+                  setRangeStart(e.target.value);
+                  setRangeAuto(false);
+                }}
                 className="bg-zinc-800 border border-zinc-700 rounded-md px-2 py-1 text-zinc-200"
               />
               <span className="text-zinc-600">→ now</span>
@@ -297,7 +380,10 @@ export default function LiveTradingPage() {
               tradesBySession={visibleTradesBySession}
               tick={ticks["KRW-ETH"]}
               signals={stripSessionId != null ? (signalsBySession[stripSessionId] ?? []) : []}
+              mlLevels={mlLevels}
               hiddenSessionIds={hiddenSessionIds}
+              preserveView={rangeAuto}
+              onReachStart={canExtend ? extendRange : undefined}
             />
           </CardContent>
         </Card>
@@ -456,7 +542,10 @@ export default function LiveTradingPage() {
             presets={presets}
             ticks={ticks}
             onStart={startSession}
-            onStop={stopSession}
+            lendings={lendings}
+            onStop={async (id) => {
+              if (await confirmLeavingLoan(id, "정지")) stopSession(id);
+            }}
             onDelete={async (id) => {
               const ok = await confirmDialog({
                 title: "세션 삭제",
@@ -473,7 +562,8 @@ export default function LiveTradingPage() {
                   </div>
                 ),
               });
-              if (ok) deleteSession(id);
+              // 열린 대여가 있으면 백엔드가 삭제를 거부한다.
+              if (ok) deleteSession(id).catch((e) => window.alert(e instanceof Error ? e.message : String(e)));
             }}
             onPromoteRequest={(s) => setPromoteTarget(s)}
             onDemote={handleDemote}
@@ -498,8 +588,10 @@ export default function LiveTradingPage() {
       {promoteTarget && (
         <PromoteRealDialog
           session={promoteTarget}
+          shortCapable={presets.find((p) => p.id === promoteTarget.preset_id)?.strategy_key === "V15-ML"}
           onClose={() => setPromoteTarget(null)}
-          onConfirm={async (accountId) => {
+          onConfirm={async (accountId, realShort, maxShortKrw) => {
+            await setSessionRealShort(promoteTarget.id, realShort, maxShortKrw);
             await toggleSessionMode(promoteTarget.id, "real", accountId);
           }}
         />

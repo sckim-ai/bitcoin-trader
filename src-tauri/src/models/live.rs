@@ -127,6 +127,45 @@ pub struct LiveSession {
     /// Real 세션은 이 필드를 참조하지 않음 (자기 계정 webhook만 사용).
     #[serde(default)]
     pub notify_account_ids: Vec<i64>,
+    /// 실거래 숏 허용(023). 꺼져 있으면 숏 신호에 알림만 보낸다. 켜면 Upbit 코인빌리기로
+    /// 빌려서 팔고 되사서 갚는다 (V15-ML).
+    #[serde(default)]
+    pub real_short: bool,
+    /// 숏 한 건에 빌릴 금액 상한(KRW). None = 상한 없음(KRW 잔고 × 숏 규모).
+    #[serde(default)]
+    pub max_short_krw: Option<f64>,
+}
+
+/// 세션이 만든 코인빌리기 대여 한 건(023). 대여의 유무·수량·LTV는 매 사이클 Upbit에서 읽고,
+/// 여기에는 "이 대여가 이 세션의 것"이라는 사실과 매도·되사기 진행분을 남긴다.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LendingPosition {
+    pub id: i64,
+    pub session_id: i64,
+    pub borrow_identifier: String,
+    pub lending_uuid: Option<String>,
+    pub currency: String,
+    pub borrowed_volume: f64,
+    pub collateral_krw: f64,
+    pub sold_volume: f64,
+    pub sold_krw: f64,
+    pub bought_volume: f64,
+    pub bought_krw: f64,
+    /// requested(빌리기 요청 보냄, 확인 전) / open / closed / failed
+    pub state: String,
+    pub fee_krw: Option<f64>,
+    pub opened_at: String,
+    pub expire_at: Option<String>,
+    pub closed_at: Option<String>,
+    /// 마지막 사이클에 본 LTV (화면 표시용).
+    pub last_ltv: Option<f64>,
+}
+
+impl LendingPosition {
+    /// 매도 평균가 (아직 판 것이 없으면 None).
+    pub fn entry_price(&self) -> Option<f64> {
+        (self.sold_volume > 0.0).then(|| self.sold_krw / self.sold_volume)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +181,10 @@ pub struct LiveTrade {
     pub pnl: Option<f64>,
     pub pnl_pct: Option<f64>,
     pub is_real: bool,
+    /// 거래 시점의 Upbit 계정 (018). 세션의 현재 계정이 아니라 스냅샷이므로
+    /// 세션이 다른 계정으로 재승격돼도 과거 거래의 귀속은 바뀌지 않는다.
+    /// None = 계정 없이 real로 전환된 구버전 세션의 거래.
+    pub upbit_account_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

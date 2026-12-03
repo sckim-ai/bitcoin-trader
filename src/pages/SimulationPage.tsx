@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useSimulationStore } from "../stores/simulationStore";
+import { useSimulationStore, type SubTab } from "../stores/simulationStore";
 import PerformanceChart from "../components/charts/PerformanceChart";
 import { Card, CardContent, CardHeader } from "../components/ui/Card";
 import { MetricCard } from "../components/ui/MetricCard";
@@ -8,6 +8,11 @@ import { Select } from "../components/ui/Select";
 import { Input } from "../components/ui/Input";
 import { NumberInput } from "../components/ui/NumberInput";
 import { Play, RotateCcw, ChevronDown, ChevronRight, Save, FolderOpen } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
+import PeriodAnalysis from "../components/simulation/PeriodAnalysis";
+import WalkforwardPanel from "../components/simulation/WalkforwardPanel";
+import WalkforwardResults from "../components/simulation/WalkforwardResults";
+import { useWalkforwardStore } from "../stores/walkforwardStore";
 import type { ParameterRange, Preset } from "../types";
 import SavePresetDialog from "../components/live/SavePresetDialog";
 import LoadPresetDialog from "../components/live/LoadPresetDialog";
@@ -22,6 +27,12 @@ const fmtMetric = (n: number | null | undefined, digits: number, nullLabel = "�
 const MARKET_OPTIONS = [
   { value: "BTC", label: "BTC" },
   { value: "ETH", label: "ETH" },
+];
+
+const SUB_TABS: { key: SubTab; label: string }[] = [
+  { key: "single", label: "단일 실행" },
+  { key: "period", label: "기간 분석" },
+  { key: "walkforward", label: "워크포워드 검증" },
 ];
 
 const TIMEFRAME_OPTIONS = [
@@ -75,7 +86,28 @@ export default function SimulationPage() {
     fetchStrategies,
     runSimulation,
     applyOptimizedParams,
+    subTab,
+    setSubTab,
+    runPeriodAnalysis,
   } = useSimulationStore();
+
+  // ?tab=period|walkforward picks the initial sub-tab; later switches keep the URL in sync (replace).
+  const [searchParams, setSearchParams] = useSearchParams();
+  useEffect(() => {
+    const t = searchParams.get("tab");
+    if (t === "period" || t === "walkforward") setSubTab(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // 워크포워드 이벤트는 탭과 무관하게 페이지 마운트 동안 구독 (탭을 옮겨도 진행 유지).
+  useEffect(() => {
+    const unsub = useWalkforwardStore.getState().subscribe();
+    void useWalkforwardStore.getState().reconcile();
+    return () => void unsub.then((off) => off());
+  }, []);
+  const switchTab = (t: SubTab) => {
+    setSubTab(t);
+    setSearchParams(t === "single" ? {} : { tab: t }, { replace: true });
+  };
 
   const [showSavePreset, setShowSavePreset] = useState(false);
   const [showLoadPreset, setShowLoadPreset] = useState(false);
@@ -107,10 +139,16 @@ export default function SimulationPage() {
       until: preset.until_ts ?? until,
       params: full,
     });
+    // 프리셋에 없는 값을 기본값으로 채운다 (편집기 표시 = 실제 실행 값)
+    void fetchStrategies();
   };
 
   useEffect(() => {
-    fetchStrategies();
+    // tab=period 진입(최적화 해에서 넘어온 경우)은 hydrate 완료 후 기간 분석 자동 실행.
+    void fetchStrategies().then(() => {
+      if (searchParams.get("tab") === "period") void runPeriodAnalysis();
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fetchStrategies]);
 
   const [simulationOpen, setSimulationOpen] = useState(true);
@@ -131,7 +169,8 @@ export default function SimulationPage() {
     const feeDrag = 2 * feeRate;
     let acc = 1.0;
     return result.trades.map((t) => {
-      acc *= 1 + t.pnl_pct - feeDrag;
+      // 숏은 자금의 weight만큼만 들어가므로 손익도 그만큼만 자산에 반영된다
+      acc *= 1 + (t.weight ?? 1) * (t.pnl_pct - feeDrag);
       return acc - 1;
     });
   }, [result, params]);
@@ -141,7 +180,7 @@ export default function SimulationPage() {
   // the open leg's return from the engine's authoritative total_return so the
   // synthetic row's Cum % matches exactly.
   const openLeg = useMemo(() => {
-    if (!result || result.last_position !== 1) return null;
+    if (!result || result.last_position === 0) return null;
     const engineFactor = 1 + result.total_return / 100;
     const closedFactor =
       cumReturns.length > 0 ? 1 + cumReturns[cumReturns.length - 1] : 1;
@@ -152,6 +191,9 @@ export default function SimulationPage() {
       cum_return: engineFactor - 1,
     };
   }, [result, cumReturns]);
+
+  // 숏 거래가 있으면 표를 진입·청산 기준으로 읽게 한다 (숏은 진입이 매도, 청산이 매수)
+  const hasShort = !!result?.trades.some((t) => t.side === "short") || result?.last_position === -1;
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -208,6 +250,16 @@ export default function SimulationPage() {
               </>
             )}
           </Button>
+          <Button
+            variant="secondary"
+            disabled={!selectedStrategy}
+            onClick={() => {
+              switchTab("period");
+              void runPeriodAnalysis();
+            }}
+          >
+            기간 분석으로 보기
+          </Button>
           <Button variant="secondary" onClick={() => setShowLoadPreset(true)}>
             <FolderOpen size={14} />
             Load Preset
@@ -228,14 +280,40 @@ export default function SimulationPage() {
             </span>
           )}
         </div>
+
+        <div className="flex gap-1">
+          {SUB_TABS.map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => switchTab(t.key)}
+              className={`px-3 py-1.5 text-sm rounded-lg transition-colors ${
+                subTab === t.key
+                  ? "bg-amber-500/15 text-amber-400 font-semibold"
+                  : "text-zinc-500 hover:text-zinc-300"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
       </div>
 
-      {error && (
+      {subTab === "period" && <PeriodAnalysis />}
+      {subTab === "walkforward" && (
+        <div className="space-y-6">
+          <WalkforwardPanel />
+          <WalkforwardResults />
+        </div>
+      )}
+
+      {subTab === "single" && error && (
         <div className="bg-rose-500/10 border border-rose-500/20 rounded-xl px-4 py-3 text-rose-400 text-sm">
           {error}
         </div>
       )}
 
+      {subTab === "single" && (<>
       {/* Shared collapse toggle for Params + Results */}
       {(currentStrategy || result) && (
         <div className="pt-3">
@@ -414,10 +492,13 @@ export default function SimulationPage() {
                     <thead>
                       <tr className="border-b border-[#1e1e26]">
                         <th className="text-left py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">#</th>
-                        <th className="text-left py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">Buy Time</th>
-                        <th className="text-left py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">Sell Time</th>
-                        <th className="text-right py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">Buy Price</th>
-                        <th className="text-right py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">Sell Price</th>
+                        {hasShort && (
+                          <th className="text-left py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">Side</th>
+                        )}
+                        <th className="text-left py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">{hasShort ? "Entry Time" : "Buy Time"}</th>
+                        <th className="text-left py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">{hasShort ? "Exit Time" : "Sell Time"}</th>
+                        <th className="text-right py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">{hasShort ? "Entry Price" : "Buy Price"}</th>
+                        <th className="text-right py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">{hasShort ? "Exit Price" : "Sell Price"}</th>
                         <th className="text-right py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">PnL %</th>
                         <th className="text-right py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">Cum %</th>
                         <th className="text-right py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">Hold</th>
@@ -429,6 +510,17 @@ export default function SimulationPage() {
                       {result.trades.map((t, i) => (
                         <tr key={i} className="border-b border-[#1e1e26]/50 hover:bg-[#141419] transition-colors">
                           <td className="py-2.5 px-3 text-zinc-500">{i + 1}</td>
+                          {hasShort && (
+                            <td className="py-2.5 px-3 text-xs whitespace-nowrap">
+                              {t.side === "short" ? (
+                                <span className="inline-block px-2 py-0.5 rounded-md bg-fuchsia-500/15 text-fuchsia-300 font-semibold" title="빌려서 매도 → 되사서 상환. 손익은 자금의 이 비율만큼만 자산에 반영됩니다.">
+                                  숏 ×{t.weight ?? 1}
+                                </span>
+                              ) : (
+                                <span className="inline-block px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-400">롱</span>
+                              )}
+                            </td>
+                          )}
                           <td className="py-2.5 px-3 font-data text-zinc-300 text-xs whitespace-nowrap">{formatTs(t.buy_timestamp)}</td>
                           <td className="py-2.5 px-3 font-data text-zinc-300 text-xs whitespace-nowrap">{formatTs(t.sell_timestamp)}</td>
                           <td className="text-right py-2.5 px-3 font-data text-zinc-300">{t.buy_price.toLocaleString()}</td>
@@ -457,6 +549,11 @@ export default function SimulationPage() {
                       {openLeg && (
                         <tr className="border-b border-[#1e1e26]/50 bg-amber-500/5">
                           <td className="py-2.5 px-3 text-zinc-500">{result.trades.length + 1}</td>
+                          {hasShort && (
+                            <td className="py-2.5 px-3 text-xs whitespace-nowrap text-zinc-400">
+                              {result.last_position === -1 ? "숏" : "롱"}
+                            </td>
+                          )}
                           <td className="py-2.5 px-3 font-data text-zinc-400 text-xs whitespace-nowrap">—</td>
                           <td className="py-2.5 px-3 text-xs whitespace-nowrap">
                             <span className="inline-block px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 font-semibold">
@@ -553,6 +650,7 @@ export default function SimulationPage() {
           )}
         </>
       )}
+      </>)}
 
       {showSavePreset && (
         <SavePresetDialog
@@ -595,6 +693,12 @@ function signalBadgeClass(signal: string): string {
       return "bg-amber-500/10 text-amber-400";
     case "hold":
       return "bg-emerald-500/10 text-emerald-400";
+    case "short":
+      return "bg-fuchsia-500/20 text-fuchsia-300";
+    case "short hold":
+      return "bg-fuchsia-500/10 text-fuchsia-400";
+    case "cover":
+      return "bg-violet-500/20 text-violet-300";
     default:
       return "bg-zinc-700/30 text-zinc-400";
   }

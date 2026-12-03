@@ -19,6 +19,9 @@ const SIGNAL_COLORS: Record<string, string> = {
   hold: "rgba(251, 191, 36, 0.85)",        // amber
   "sell ready": "rgba(251, 146, 60, 0.85)", // orange
   sell: "rgba(239, 68, 68, 1.0)",          // red
+  short: "rgba(217, 70, 239, 1.0)",        // fuchsia — 숏 진입
+  "short hold": "rgba(59, 130, 246, 0.8)", // blue — 숏 유지 (롱 유지의 amber와 바로 구분되게)
+  cover: "rgba(34, 211, 238, 1.0)",        // cyan — 숏 청산
 };
 
 interface Props {
@@ -124,6 +127,9 @@ export default function SignalStripChart({ marketData, signals, onChartReady }: 
         <Legend label="Hold" color={SIGNAL_COLORS.hold} />
         <Legend label="Sell Ready" color={SIGNAL_COLORS["sell ready"]} />
         <Legend label="Sell" color={SIGNAL_COLORS.sell} />
+        <Legend label="Short" color={SIGNAL_COLORS.short} />
+        <Legend label="Short Hold" color={SIGNAL_COLORS["short hold"]} />
+        <Legend label="Cover" color={SIGNAL_COLORS.cover} />
         <Legend label="Ready" color={SIGNAL_COLORS.ready} />
       </div>
       <div ref={containerRef} className="w-full h-[80px] bg-[#0c0c0f] border border-[#1e1e26] rounded-xl" />

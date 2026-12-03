@@ -82,6 +82,8 @@ pub fn api_routes() -> Router<Arc<AppState>> {
         .route("/api/trading/position", get(position_handler))
         .route("/api/simulation/run", post(simulation_handler))
         .route("/api/strategies", get(strategies_handler))
+        .route("/api/public-ip", get(public_ip_handler))
+        .route("/api/proxy", get(proxy_status_handler).post(save_proxy_handler))
 }
 
 // --- Handlers ---
@@ -146,6 +148,36 @@ async fn price_handler(
         .await
         .map_err(|e| internal_err(e.to_string()))?;
     Ok(Json(serde_json::json!({ "price": price })))
+}
+
+/// Resolved server-side on purpose: the PWA client must report the IP of the
+/// machine that talks to Upbit, not the IP of whoever opened the browser.
+async fn public_ip_handler() -> Result<Json<serde_json::Value>, ApiError> {
+    let ip = crate::commands::upbit_keys::get_public_ip()
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "ip": ip })))
+}
+
+/// Proxy settings mirror the Tauri commands so the PWA build can configure the
+/// egress route too — without it, a browser-only deployment could never fix
+/// the IP that Upbit sees.
+async fn proxy_status_handler() -> Json<crate::commands::upbit_keys::ProxyStatus> {
+    Json(crate::commands::upbit_keys::get_proxy_status())
+}
+
+#[derive(serde::Deserialize)]
+struct ProxyReq {
+    url: String,
+}
+
+async fn save_proxy_handler(
+    Json(body): Json<ProxyReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ip = crate::commands::upbit_keys::save_proxy_url(body.url)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "egress_ip": ip })))
 }
 
 async fn position_handler(

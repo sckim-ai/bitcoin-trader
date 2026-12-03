@@ -20,6 +20,16 @@ pub struct OptimizerConfig {
     pub min_win_rate: f64,
     pub min_trades: usize,
     pub min_return: f64,
+    /// 조기 종료: front의 목적함수별 최고값이 이 세대 수 동안 안 오르면 중단 (0 = 끔).
+    pub patience: usize,
+    /// 체결 슬리피지(편도, 비율 — 0.0005 = 0.05%). 최적화 평가에서 수수료에 더한다.
+    /// 없으면 수수료만 반영돼 잦은 매매 전략이 비용을 과소평가한 채 고빈도로 쏠린다(2026-10-28 발견).
+    #[serde(default)]
+    pub slippage: f64,
+    /// 숏(코인빌리기 공매도)을 탐색에 포함할지. 켜면 숏을 지원하는 전략(V15-ML)의 숏 스위치를 1로
+    /// 고정하고 숏 진입·청산 기준을 함께 탐색한다. 끄면 스위치를 0으로 고정하고 숏 기준은 탐색하지 않는다.
+    #[serde(default)]
+    pub allow_short: bool,
 }
 
 impl Default for OptimizerConfig {
@@ -33,6 +43,9 @@ impl Default for OptimizerConfig {
             min_win_rate: 0.0,
             min_trades: 0,
             min_return: 0.0,
+            patience: 0,
+            slippage: 0.0,
+            allow_short: false,
         }
     }
 }

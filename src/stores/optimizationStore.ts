@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { ParetoSolution } from "../types";
-import type { OptimizationRunSummary, OptimizationGenerationView } from "../lib/api";
+import type { OptimizationRunSummary, OptimizationGenerationView, HoldoutMetrics } from "../lib/api";
 
 export interface GenerationEvent {
   run_id: number;
@@ -32,10 +32,22 @@ interface OptimizationState {
   generations: number;
   crossoverRate: number;
   mutationRate: number;
+  /// 조기 종료 세대 수 (0 = 끔)
+  patience: number;
   selectedObjectives: string[];
   minWinRate: number;
   minTrades: number;
   minReturn: number;
+  /// 체결 슬리피지(편도, %) — 최적화·Holdout 평가에서 수수료에 더한다
+  slippage: number;
+  /// 숏(코인빌리기 공매도)을 탐색에 포함 — 숏을 지원하는 전략(V15-ML)에만 영향
+  allowShort: boolean;
+  /// Out-of-sample window. Used for post-hoc overfitting checks via
+  /// `evaluate_holdout`, and — when an `oos_` objective is selected — sent to
+  /// the optimizer as `oos_since`/`oos_until` so NSGA-II scores against it
+  /// directly (at which point it is no longer a clean holdout).
+  holdoutSince: string;
+  holdoutUntil: string;
 
   // Runtime
   running: boolean;
@@ -52,9 +64,16 @@ interface OptimizationState {
   /// slider's upper bound. `null` during a fresh live run — the in-flight
   /// `progress.total_generations` (the configured target) is used instead.
   maxGeneration: number | null;
+  /// 마지막 실행이 Early Stop(개선 정체)으로 목표 세대 전에 끝났는가
+  earlyStopped: boolean;
   /// Generation currently being lazy-fetched (slider scrub). Gates the
   /// Pareto chart's placeholder and prevents duplicate in-flight requests.
   scrubLoading: boolean;
+  /// OOS metrics for the currently displayed Pareto front, index-aligned with
+  /// `displayedEvent.front`. Null until the user clicks Evaluate Holdout;
+  /// cleared whenever the displayed generation/run changes (it goes stale).
+  holdoutResults: HoldoutMetrics[] | null;
+  holdoutLoading: boolean;
 
   // Recent Runs — cached in the store so tab re-entry is instant. The page
   // still kicks off a background refresh, but users see the last known
@@ -89,6 +108,8 @@ interface OptimizationState {
   setRuns: (runs: OptimizationRunSummary[]) => void;
   setRunsLoading: (b: boolean) => void;
   setLoadingRunId: (id: number | null) => void;
+  setHoldoutResults: (r: HoldoutMetrics[] | null) => void;
+  setHoldoutLoading: (b: boolean) => void;
 }
 
 function toEvent(runId: number, view: OptimizationGenerationView): GenerationEvent {
@@ -107,13 +128,13 @@ function toEvent(runId: number, view: OptimizationGenerationView): GenerationEve
     total_generations: view.max_generation,
     best_return: Number.isFinite(bestReturn) ? bestReturn : 0,
     best_win_rate: Number.isFinite(bestWinRate) ? bestWinRate : 0,
-    front_size: view.solutions.length,
+    // 저장 행은 인구 전체일 수 있다(2026-10-29~) — front 크기는 rank 0만 센다.
+    front_size: solutions.filter((s) => s.rank === 0).length,
     front: solutions,
   };
 }
 
 const LIVE_HISTORY_LIMIT = 120;
-const FRONT_DISPLAY_LIMIT = 50;
 
 function finite(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
@@ -135,7 +156,7 @@ function sanitizeSolution(s: ParetoSolution): ParetoSolution {
 }
 
 function sanitizeFront(front: ParetoSolution[]): ParetoSolution[] {
-  return (front ?? []).slice(0, FRONT_DISPLAY_LIMIT).map(sanitizeSolution);
+  return (front ?? []).map(sanitizeSolution);
 }
 
 function sanitizeEvent(ev: GenerationEvent): GenerationEvent {
@@ -156,12 +177,19 @@ export const useOptimizationStore = create<OptimizationState>((set) => ({
   until: "2026-03-31",
   populationSize: 500,
   generations: 500,
-  crossoverRate: 0.5,
-  mutationRate: 0.5,
-  selectedObjectives: ["total_return", "win_rate", "total_trades"],
+  // NSGA-II 표준값. mutationRate = 변수당 변이 확률 (polynomial mutation).
+  crossoverRate: 0.9,
+  mutationRate: 0.1,
+  patience: 50,
+  // total_trades는 수익과 충돌해 front를 인구 전체로 부풀린다 → 목적함수 대신 Min Trades 제약으로.
+  selectedObjectives: ["total_return", "monthly_p25"],
   minWinRate: 50,
   minTrades: 20,
   minReturn: 0,
+  slippage: 0.05,
+  allowShort: false,
+  holdoutSince: "2026-04-01",
+  holdoutUntil: "2026-06-13",
 
   running: false,
   currentRunId: null,
@@ -171,7 +199,10 @@ export const useOptimizationStore = create<OptimizationState>((set) => ({
   selectedSolution: null,
   error: null,
   maxGeneration: null,
+  earlyStopped: false,
   scrubLoading: false,
+  holdoutResults: null,
+  holdoutLoading: false,
 
   runs: [],
   runsLoading: false,
@@ -186,13 +217,20 @@ export const useOptimizationStore = create<OptimizationState>((set) => ({
         progress: safe,
         genHistory: [...state.genHistory, safe].slice(-LIVE_HISTORY_LIMIT),
         selectedGen: safe.generation,
+        holdoutResults: null,
       };
     }),
   onCompletionEvent: (ev) =>
-    set((state) => ({
-      running: false,
-      error: ev.status === "error" && ev.error ? ev.error : state.error,
-    })),
+    set((state) => {
+      // 타임라인 끝을 실제로 돈 세대로 맞춘다 — Early Stop이면 목표(예: 100)보다 짧다.
+      const target = state.progress?.total_generations ?? 0;
+      return {
+        running: false,
+        error: ev.status === "error" && ev.error ? ev.error : state.error,
+        maxGeneration: ev.generations_run > 0 ? ev.generations_run : state.maxGeneration,
+        earlyStopped: ev.status === "completed" && ev.generations_run > 0 && ev.generations_run < target,
+      };
+    }),
   startRun: (runId) =>
     set({
       currentRunId: runId,
@@ -203,10 +241,16 @@ export const useOptimizationStore = create<OptimizationState>((set) => ({
       selectedSolution: null,
       error: null,
       maxGeneration: null,
+      earlyStopped: false,
       scrubLoading: false,
+      holdoutResults: null,
     }),
   setRunning: (b) => set({ running: b }),
-  setSelectedGen: (g) => set({ selectedGen: g }),
+  // Changing the displayed generation invalidates any holdout results, which
+  // were computed against the previous front.
+  setSelectedGen: (g) => set({ selectedGen: g, holdoutResults: null }),
+  setHoldoutResults: (r) => set({ holdoutResults: r }),
+  setHoldoutLoading: (b) => set({ holdoutLoading: b }),
   setSelectedSolution: (s) => set({ selectedSolution: s }),
   setError: (e) => set({ error: e }),
   resetRun: () =>
@@ -217,7 +261,9 @@ export const useOptimizationStore = create<OptimizationState>((set) => ({
       selectedSolution: null,
       currentRunId: null,
       maxGeneration: null,
+      earlyStopped: false,
       scrubLoading: false,
+      holdoutResults: null,
     }),
   setRuns: (runs) => set({ runs }),
   setRunsLoading: (b) => set({ runsLoading: b }),
@@ -235,7 +281,9 @@ export const useOptimizationStore = create<OptimizationState>((set) => ({
       selectedSolution: null,
       running: false,
       maxGeneration: view.max_generation,
+      earlyStopped: false,
       scrubLoading: false,
+      holdoutResults: null,
     });
   },
 

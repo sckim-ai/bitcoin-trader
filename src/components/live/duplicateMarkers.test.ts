@@ -105,6 +105,7 @@ function makeSell(): FakeTrade {
     pnl: null,
     pnl_pct: 0.0154,
     is_real: false,
+    upbit_account_id: null,
   };
 }
 

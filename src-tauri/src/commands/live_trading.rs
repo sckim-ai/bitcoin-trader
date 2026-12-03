@@ -1,5 +1,5 @@
 use crate::db::live_repo;
-use crate::models::live::{LiveSession, LiveTrade, Preset};
+use crate::models::live::{LendingPosition, LiveSession, LiveTrade, Preset};
 use crate::models::trading::TradingParameters;
 use crate::state::AppState;
 use chrono::Utc;
@@ -180,6 +180,29 @@ pub fn set_session_order_cap(
     Ok(())
 }
 
+/// 실거래 숏 허용 스위치와 숏 금액 상한. 켜면 real 모드에서 숏 신호에 Upbit 코인빌리기로 실제로
+/// 빌려서 팔고 되사서 갚는다. 꺼도 이미 열린 대여는 그대로 남는다(자동 청산하지 않음).
+#[tauri::command]
+pub fn set_session_real_short(
+    id: i64,
+    enabled: bool,
+    max_short_krw: Option<f64>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    // 0 / 음수는 "상한 없음"으로 본다 (매수 상한과 같은 규칙).
+    let cap = max_short_krw.filter(|&v| v > 0.0);
+    live_repo::set_session_real_short(&conn, id, enabled, cap).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 끝나지 않은 코인빌리기 대여(세션이 만든 것). 세션 표의 만기·LTV 표시와 정지 경고에 쓴다.
+#[tauri::command]
+pub fn list_open_lendings(state: State<'_, AppState>) -> Result<Vec<LendingPosition>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    live_repo::list_open_lending_positions(&conn).map_err(|e| e.to_string())
+}
+
 /// paper 세션의 Discord 알림 토글. real 세션은 항상 알림이 가므로 호출이 무해(no-op 같은 효과).
 /// 016 도입 boolean 토글 — 새 UI는 `set_session_notify_account_ids` 사용.
 #[tauri::command]
@@ -284,6 +307,10 @@ pub fn stop_session(id: i64, state: State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 pub fn delete_session(id: i64, state: State<'_, AppState>) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
+    // 열린 대여의 기록이 세션과 함께 지워지면 그 대여를 청산할 주체가 없어진다.
+    if live_repo::open_lending_position(&conn, id).map_err(|e| e.to_string())?.is_some() {
+        return Err("이 세션이 만든 코인빌리기 대여가 아직 열려 있어 삭제할 수 없습니다. 먼저 청산(상환)하세요.".into());
+    }
     live_repo::delete_session(&conn, id).map_err(|e| e.to_string())?;
     drop(conn);
     state.paper_session_ids.lock().map_err(|e| e.to_string())?.remove(&id);
@@ -390,6 +417,15 @@ pub fn list_pending_orders(state: State<'_, AppState>) -> Result<Vec<PendingOrde
         placed_at: p.placed_at,
         last_checked: p.last_checked,
     }).collect())
+}
+
+/// Recent live-cycle log lines (oldest first) for the LiveTrading log panel.
+/// Read from the day-rolled files `live_log!` writes, not from the broadcast
+/// channel — that channel carries nothing to a listener attached after the
+/// fact, so page navigation and app restarts would otherwise start empty.
+#[tauri::command]
+pub fn get_recent_live_logs(limit: usize) -> Result<Vec<String>, String> {
+    Ok(crate::core::file_logger::read_recent_lines(limit))
 }
 
 /// Stop every running real session immediately. Returns the affected ids.

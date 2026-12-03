@@ -240,6 +240,58 @@ pub fn clear_upbit_keys() -> Result<(), String> {
     Ok(())
 }
 
+// ── Public egress IP (Upbit API key IP allowlist) ────────────────────────────
+
+/// Upbit matches an API key's IP allowlist against the *egress* address the
+/// exchange observes, so a local NIC address (192.168.x.x) is useless here —
+/// the only way to learn the right value is to ask a server what it saw.
+///
+/// Two providers: if the first is unreachable the second still answers. Both
+/// return a bare IP string in the body (no JSON), so parsing is just a trim.
+const IP_ECHO_URLS: [&str; 2] = ["https://api.ipify.org", "https://checkip.amazonaws.com"];
+
+/// Returns the public IP this process sends requests from — the value to paste
+/// into Upbit's "허용 IP" field. Because it is resolved here (not in the
+/// browser), a PWA client sees the trading machine's IP, not its own.
+/// Ask each echo provider in turn which address it saw. Shared with proxy
+/// validation, so "what IP does Upbit see" is answered by one code path
+/// whether or not a proxy is in play.
+async fn fetch_egress_ip(client: &reqwest::Client) -> Result<String, String> {
+    let mut last_err = String::new();
+    for url in IP_ECHO_URLS {
+        match client.get(url).send().await {
+            Ok(resp) => match resp.text().await {
+                Ok(body) => {
+                    let ip = body.trim();
+                    if ip.parse::<std::net::IpAddr>().is_ok() {
+                        return Ok(ip.to_string());
+                    }
+                    last_err = format!("{url}: unexpected body ({} bytes)", body.len());
+                }
+                Err(e) => last_err = format!("{url}: read body: {e}"),
+            },
+            Err(e) => last_err = format!("{url}: {e}"),
+        }
+    }
+    Err(format!("공인 IP 조회 실패 — {last_err}"))
+}
+
+/// Returns the public IP this process sends requests from — the value to paste
+/// into Upbit's "허용 IP" field. Because it is resolved here (not in the
+/// browser), a PWA client sees the trading machine's IP, not its own.
+///
+/// Goes through the egress proxy when one is configured, so the badge shows
+/// the address Upbit actually observes rather than the local one.
+#[tauri::command]
+pub async fn get_public_ip() -> Result<String, String> {
+    let client = crate::api::upbit::http_client_builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+
+    fetch_egress_ip(&client).await
+}
+
 /// Validate the keys by hitting Upbit's authenticated /v1/accounts endpoint
 /// (via `get_all_balances`). Returns the number of currencies the account
 /// holds — a non-zero or zero value both prove the keys work; only an Err
@@ -254,4 +306,59 @@ pub async fn test_upbit_connection() -> Result<usize, String> {
         .await
         .map_err(|e| format!("Upbit API rejected the keys: {e}"))?;
     Ok(balances.len())
+}
+
+// ── Egress proxy (static IP for Upbit's allowlist) ───────────────────────────
+
+#[derive(Serialize)]
+pub struct ProxyStatus {
+    pub configured: bool,
+    /// Password-masked URL for display. None when nothing is configured.
+    pub masked_url: Option<String>,
+    /// "keyring" / "env" / "none" — tells the UI whether the value came from
+    /// Settings or an env var, matching how key status is reported.
+    pub source: &'static str,
+}
+
+#[tauri::command]
+pub fn get_proxy_status() -> ProxyStatus {
+    let (url, source) = crate::api::upbit::load_proxy_url_full();
+    ProxyStatus {
+        configured: url.is_some(),
+        masked_url: url.as_deref().map(crate::api::upbit::mask_proxy_url),
+        source,
+    }
+}
+
+/// Store the proxy URL only after proving it actually carries traffic, and
+/// return the egress IP seen through it — the value to paste into Upbit's
+/// 허용 IP field.
+///
+/// Validating before storing is the point: a proxy that silently fails to
+/// apply leaves trading on the dynamic address it was meant to escape, which
+/// surfaces much later as an unexplained 401.
+///
+/// A blank URL clears the setting (back to a direct connection).
+#[tauri::command]
+pub async fn save_proxy_url(url: String) -> Result<Option<String>, String> {
+    let trimmed = url.trim().to_string();
+    if trimmed.is_empty() {
+        crate::api::upbit::store_proxy_url("")?;
+        return Ok(None);
+    }
+
+    let proxy = reqwest::Proxy::all(&trimmed)
+        .map_err(|e| format!("프록시 주소 형식이 잘못되었습니다: {e}"))?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("프록시 클라이언트 생성 실패: {e}"))?;
+
+    let ip = fetch_egress_ip(&client)
+        .await
+        .map_err(|e| format!("프록시 연결 실패 — 저장하지 않았습니다. {e}"))?;
+
+    crate::api::upbit::store_proxy_url(&trimmed)?;
+    Ok(Some(ip))
 }

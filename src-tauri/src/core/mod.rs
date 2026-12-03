@@ -5,3 +5,5 @@ pub mod engine;
 pub mod optimizer;
 pub mod live_signal;
 pub mod file_logger;
+pub mod period_analysis;
+pub mod walkforward;

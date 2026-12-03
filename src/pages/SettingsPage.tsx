@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Settings,
   Wallet,
@@ -7,12 +7,16 @@ import {
   Save,
   Bell,
   Send,
+  Globe,
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import {
   saveNotificationConfig,
   testNotification,
   testTradeNotifications,
+  getProxyStatus,
+  saveProxyUrl,
+  getPublicIp,
 } from "../lib/api";
 import { Card, CardContent, CardHeader } from "../components/ui/Card";
 import { Input } from "../components/ui/Input";
@@ -35,6 +39,51 @@ export default function SettingsPage() {
   const [telegramEnabled, setTelegramEnabled] = useState(false);
 
   const [notifStatus, setNotifStatus] = useState<Record<string, string>>({});
+
+  // Egress proxy — 고정 IP VPS 경유 설정
+  const [proxyUrl, setProxyUrl] = useState("");
+  const [proxyMasked, setProxyMasked] = useState<string | null>(null);
+  const [proxySource, setProxySource] = useState("none");
+  const [proxyBusy, setProxyBusy] = useState(false);
+  const [proxyMsg, setProxyMsg] = useState("");
+  const [egressIp, setEgressIp] = useState("");
+
+  useEffect(() => {
+    void refreshProxy();
+  }, []);
+
+  const refreshProxy = async () => {
+    try {
+      const st = await getProxyStatus();
+      setProxyMasked(st.masked_url);
+      setProxySource(st.source);
+      // 저장된 URL은 비밀번호를 포함하므로 백엔드가 평문으로 돌려주지 않는다.
+      // 실제 경유 여부는 아래 "현재 공인 IP"로 확인한다.
+      const ip = await getPublicIp();
+      setEgressIp(ip);
+    } catch (e) {
+      setProxyMsg(String(e));
+    }
+  };
+
+  const handleSaveProxy = async (clear: boolean) => {
+    setProxyBusy(true);
+    setProxyMsg(clear ? "해제 중..." : "프록시 연결 확인 중...");
+    try {
+      const ip = await saveProxyUrl(clear ? "" : proxyUrl);
+      setProxyUrl("");
+      setProxyMsg(
+        ip
+          ? `연결 성공 — 이 IP를 Upbit 허용 IP에 등록하세요: ${ip}`
+          : "프록시 해제됨 (직결 연결)",
+      );
+      await refreshProxy();
+    } catch (e) {
+      setProxyMsg(`실패: ${String(e)}`);
+    } finally {
+      setProxyBusy(false);
+    }
+  };
 
   const strategies = [
     { key: "V3", name: "Regime Adaptive" },
@@ -128,6 +177,61 @@ export default function SettingsPage() {
             onChange={(e) => setDefaultStrategy(e.target.value)}
             options={strategies.map((s) => ({ value: s.key, label: `${s.key} - ${s.name}` }))}
           />
+        </CardContent>
+      </Card>
+
+      {/* Egress Proxy — Upbit 허용 IP 고정 */}
+      <Card>
+        <CardHeader className="flex items-center gap-2">
+          <Globe size={16} className="text-amber-500" />
+          <h2 className="text-sm font-semibold text-zinc-300">Upbit 접속 경로 (고정 IP)</h2>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-xs text-zinc-400 leading-relaxed">
+            유동 IP 회선에서는 IP가 바뀔 때마다 Upbit가 401(no_authorization_ip)로
+            거부해 거래가 조용히 멈춥니다. 고정 IP를 가진 VPS의 프록시를 등록하면
+            Upbit가 보는 주소가 항상 그 VPS IP로 고정됩니다.
+          </p>
+
+          <div className="flex items-center gap-2 text-sm">
+            <span className="text-zinc-400">현재 Upbit가 보는 IP:</span>
+            <code className="text-amber-400">{egressIp || "조회 중..."}</code>
+          </div>
+          <div className="flex items-center gap-2 text-sm">
+            <span className="text-zinc-400">프록시:</span>
+            <code className="text-zinc-300">{proxyMasked ?? "미설정 (직결)"}</code>
+            {proxyMasked && (
+              <span className="text-xs text-zinc-500">({proxySource})</span>
+            )}
+          </div>
+
+          <Input
+            label="프록시 주소"
+            placeholder="http://user:password@VPS_IP:3128"
+            value={proxyUrl}
+            onChange={(e) => setProxyUrl(e.target.value)}
+          />
+
+          <div className="flex gap-2">
+            <Button
+              size="sm"
+              disabled={proxyBusy || !proxyUrl.trim()}
+              onClick={() => void handleSaveProxy(false)}
+            >
+              <Save size={14} className="mr-1" />
+              연결 확인 후 저장
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={proxyBusy || !proxyMasked}
+              onClick={() => void handleSaveProxy(true)}
+            >
+              해제
+            </Button>
+          </div>
+
+          {proxyMsg && <p className="text-xs text-zinc-400">{proxyMsg}</p>}
         </CardContent>
       </Card>
 

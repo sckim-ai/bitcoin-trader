@@ -15,8 +15,15 @@ import {
   setSessionNotifyDiscord as apiSetNotifyDiscord,
   setSessionNotifyAccountIds as apiSetNotifyAccountIds,
   subscribeTicks,
+  getRecentLiveLogs,
 } from "../lib/live";
 import { getMarketData, autoUpdateAllMarkets } from "../lib/api";
+
+/// Live log ring-buffer size. Matches what the panel used to keep locally.
+const MAX_LOG_LINES = 200;
+
+/// 다음 `loadMarketData` 조회 전에 Upbit 동기화가 필요한지. 화면 상태가 아니라서 스토어 밖에 둔다.
+let marketSyncWanted = false;
 
 interface LiveTradingState {
   sessions: LiveSession[];
@@ -26,6 +33,8 @@ interface LiveTradingState {
   ticks: Record<string, TickData>;
   loading: boolean;
   marketData: MarketData[] | null;
+  /// `marketData`의 조회 시작 시각. null이면 전체 이력.
+  marketDataSince: string | null;
   loadingMarketData: boolean;
   /// Per-candle signal log derived by replaying a session's preset on the
   /// visible window. Keyed by session.id.
@@ -34,12 +43,18 @@ interface LiveTradingState {
   /// empty array means every session is visible — that's why we track the
   /// negative ("hidden") set: new sessions show up by default, no sync needed.
   hiddenSessionIds: number[];
+  /// Live cycle log lines, oldest first. Lives here rather than in
+  /// LiveLogPanel so leaving the page doesn't throw the buffer away —
+  /// `subscribeEvents` re-seeds it from the log file on every mount, which
+  /// also fills in whatever was logged while the page was unmounted.
+  logLines: string[];
 
   refreshAll: () => Promise<void>;
   refreshSessions: () => Promise<void>;
   refreshPresets: () => Promise<void>;
   refreshTrades: (sessionId: number) => Promise<void>;
-  loadMarketData: () => Promise<void>;
+  /// `since`(ISO 날짜)를 주면 조회 창의 시작을 바꾼다. 생략하면 Upbit 동기화 후 같은 창을 다시 읽는다.
+  loadMarketData: (since?: string) => Promise<void>;
   loadAllSessionTrades: () => Promise<void>;
   loadSessionSignals: (sessionId: number, since: string) => Promise<void>;
 
@@ -63,6 +78,8 @@ interface LiveTradingState {
 
   toggleSessionVisibility: (id: number) => void;
   setAllSessionsVisible: (visible: boolean) => void;
+  /// 화면 정리용. 파일이 원본이라 다음 마운트 때 다시 채워진다.
+  clearLogs: () => void;
 
   subscribeEvents: () => Promise<() => void>;
 }
@@ -74,25 +91,33 @@ export const useLiveTradingStore = create<LiveTradingState>((set, get) => ({
   ticks: {},
   loading: false,
   marketData: null,
+  marketDataSince: null,
   loadingMarketData: false,
   signalsBySession: {},
   hiddenSessionIds: [],
+  logLines: [],
 
-  loadMarketData: async () => {
+  loadMarketData: async (since) => {
+    // `since`가 오면 창만 바꾼다(DB 조회만). 없으면 새로고침: Upbit에서 최신 봉을 받은 뒤 같은 창을 다시 읽는다.
+    if (since) set({ marketDataSince: since });
+    else marketSyncWanted = true;
+    // 진행 중인 실행이 아래 루프에서 새 요청까지 처리한다.
     if (get().loadingMarketData) return;
     set({ loadingMarketData: true });
     try {
-      // Best-effort: pull the latest hourly bars from Upbit so the chart
-      // reflects current market state. Ignore failure (offline / rate-limit)
-      // — we still render whatever's already in the local DB.
-      try { await autoUpdateAllMarkets(); } catch { /* offline-safe */ }
-      const data = await getMarketData("ETH", "hour");
-      // No store-side trimming. The page's `rangeStart` is the single source of
-      // truth for the visible window — LiveTradingPage filters by `cutoffMs`
-      // and CandleChart re-fits timeScale when that window changes. Letting
-      // legacy candles through here means the user can extend `From` further
-      // back than 90 days and actually see those bars.
-      set({ marketData: data });
+      let fetched: string | null;
+      do {
+        if (marketSyncWanted) {
+          marketSyncWanted = false;
+          // Best-effort: pull the latest hourly bars from Upbit so the chart
+          // reflects current market state. Ignore failure (offline / rate-limit)
+          // — we still render whatever's already in the local DB.
+          try { await autoUpdateAllMarkets(); } catch { /* offline-safe */ }
+        }
+        // 화면에 보이는 창(`since` ~ 현재)만 받는다. 전체 이력(6만 봉)을 매시간 받지 않는다.
+        fetched = get().marketDataSince;
+        set({ marketData: await getMarketData("ETH", "hour", fetched) });
+      } while (marketSyncWanted || fetched !== get().marketDataSince);
     } finally {
       set({ loadingMarketData: false });
     }
@@ -216,6 +241,8 @@ export const useLiveTradingStore = create<LiveTradingState>((set, get) => ({
     }
   },
 
+  clearLogs: () => set({ logLines: [] }),
+
   deletePreset: async (id) => {
     await apiDeletePreset(id);
     await get().refreshPresets();
@@ -256,7 +283,22 @@ export const useLiveTradingStore = create<LiveTradingState>((set, get) => ({
       const u2 = await listen<{ session_id: number }>("session:log", (e) => {
         console.debug("session:log", e.payload);
       });
-      unsubs.push(u1, u2);
+
+      // 로그 파일이 durable한 원본 — 먼저 tail로 시딩한 뒤 스트림을 붙인다.
+      // 순서가 중요: 반대로 하면 시딩 결과가 스트림으로 받은 줄을 덮어쓴다.
+      // 페이지를 떠나 있는 동안 쌓인 줄도 이 시딩에서 함께 채워진다.
+      try {
+        set({ logLines: await getRecentLiveLogs(MAX_LOG_LINES) });
+      } catch (e) {
+        console.warn("getRecentLiveLogs failed", e);
+      }
+      const u3 = await listen<string>("live:log", (e) => {
+        set((s) => {
+          const next = [...s.logLines, e.payload];
+          return { logLines: next.length > MAX_LOG_LINES ? next.slice(-MAX_LOG_LINES) : next };
+        });
+      });
+      unsubs.push(u1, u2, u3);
     }
 
     // Market ticks (Tauri event OR SSE fallback)
@@ -277,6 +319,21 @@ export const useLiveTradingStore = create<LiveTradingState>((set, get) => ({
 /// holding 중에는 baseEquity 전체가 코인으로 변환된 것으로 보고 가격 비율을 적용.
 export function deriveSessionPnl(session: LiveSession, tick: TickData | undefined) {
   const baseEquity = session.initial_capital * (1 + (session.live_return ?? 0) / 100);
+  // 숏(V15-ML 페이퍼): 빌린 수량이 고정이라 미실현 손익 = 수량 × (진입가 − 현재가).
+  // 수량은 초기 자본 기준으로 잡혀 있으므로 현재 자산 규모로 환산한다.
+  if (session.current_position === "short" && tick != null
+      && session.current_buy_price != null && session.current_buy_price > 0
+      && session.current_buy_volume != null && session.initial_capital > 0) {
+    const pnl = session.current_buy_volume * (session.current_buy_price - tick.price)
+      * (baseEquity / session.initial_capital);
+    const currentEquity = baseEquity + pnl;
+    return {
+      currentEquity,
+      unrealizedPnl: pnl,
+      unrealizedPnlPct: baseEquity > 0 ? (pnl / baseEquity) * 100 : 0,
+      pnlPctSinceStart: currentEquity / session.initial_capital * 100 - 100,
+    };
+  }
   if (session.current_position !== "holding" || tick == null
       || session.current_buy_price == null || session.current_buy_price <= 0) {
     return {

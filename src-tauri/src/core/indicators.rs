@@ -1,6 +1,14 @@
 use crate::models::market::{Candle, IndicatorSet};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use std::collections::BTreeMap;
+
+/// 시간봉(`ts` 시작)이 참조할 일봉 날짜 = 그 시점에 이미 **마감된** 가장 최근 일봉.
+/// Upbit 일봉은 00:00Z(= KST 09:00)에 시작하므로 `build_day_psy_map` 키(일봉의 KST
+/// 날짜)는 UTC 날짜와 같고, D 일봉은 D+1 00:00Z에 마감된다 → UTC 날짜 - 1.
+/// (KST 날짜 - 1을 쓰면 KST 00~09시 봉이 형성 중인 일봉 = 미래 정보를 참조한다.)
+pub fn day_psy_ref_date(ts: DateTime<Utc>) -> NaiveDate {
+    ts.date_naive() - chrono::Duration::days(1)
+}
 
 /// Calculate all technical indicators for a slice of candles.
 pub fn calculate_all(candles: &[Candle]) -> Vec<IndicatorSet> {
@@ -9,7 +17,7 @@ pub fn calculate_all(candles: &[Candle]) -> Vec<IndicatorSet> {
 
 /// Clean variant (non-legacy): given an optional map of `NaiveDate →
 /// day-scale new-PSY value` (KST dates), fill `psy_day` on each hourly bar
-/// with the **previous KST date's** closed day-PSY.
+/// with the latest **closed** day-PSY (see `day_psy_ref_date`).
 ///
 /// Differences from the legacy C# pipeline (`DataUpdateManager.cs:380-384`):
 /// * No silent hour-PSY fallback. Unavailable day-PSY is emitted as
@@ -49,10 +57,8 @@ pub fn calculate_all_with_day_psy(
     let psy_day: Vec<f64> = candles
         .iter()
         .map(|c| {
-            let kst = c.timestamp + chrono::Duration::hours(9);
-            let prev_date = kst.date_naive() - chrono::Duration::days(1);
             effective_map
-                .get(&prev_date)
+                .get(&day_psy_ref_date(c.timestamp))
                 .copied()
                 .filter(|v| *v != 0.0)
                 .unwrap_or(f64::NAN)
@@ -80,6 +86,9 @@ pub fn calculate_all_with_day_psy(
             stoch_d: stoch_d[i],
             psy_hour: psy_hour[i],
             psy_day: psy_day[i],
+            ref_close: 0.0,
+            ml_signal: 0.0,
+            ml_short_signal: 0.0,
         });
     }
     result
@@ -111,7 +120,7 @@ fn calc_sma(data: &[f64], period: usize) -> Vec<f64> {
 
 // ─── RSI (Wilder's smoothing) ───
 
-fn calc_rsi(closes: &[f64], period: usize) -> Vec<f64> {
+pub(crate) fn calc_rsi(closes: &[f64], period: usize) -> Vec<f64> {
     let n = closes.len();
     let mut out = vec![0.0; n];
     if n <= period {
@@ -450,6 +459,21 @@ mod tests {
         let data = vec![100.0; 30];
         let sma = calc_sma(&data, 25);
         assert!((sma[24] - 100.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn day_psy_uses_last_closed_day_candle() {
+        // Upbit 일봉은 00:00Z(= KST 09:00) 시작 → 09-28 일봉은 09-29 00:00Z에 마감.
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        let map = BTreeMap::from([(d(9, 27), 0.3), (d(9, 28), -0.5)]);
+        let candles: Vec<Candle> = ["2026-09-28T14:00:00Z", "2026-09-28T19:00:00Z", "2026-09-29T00:00:00Z"]
+            .iter()
+            .map(|t| Candle { timestamp: t.parse().unwrap(), open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 1.0 })
+            .collect();
+        let sets = calculate_all_with_day_psy(&candles, Some(&map));
+        assert_eq!(sets[0].psy_day, 0.3); // KST 09-28 23:00
+        assert_eq!(sets[1].psy_day, 0.3); // KST 09-29 04:00 — 09-28 일봉은 아직 형성 중
+        assert_eq!(sets[2].psy_day, -0.5); // KST 09-29 09:00 — 09-28 일봉 마감
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { useLiveTradingStore } from "../../stores/liveTradingStore";
 
 const MAX_LINES = 200;
 
@@ -20,25 +20,17 @@ function classifyLine(line: string): { color: string; tag: string } {
   return { color: "text-zinc-400", tag: "INFO" };
 }
 
-/** Real-time log panel. Subscribes to backend `live:log` events (broadcast
- *  from `live_log!` in file_logger.rs), keeps a 200-line ring buffer, and
- *  auto-scrolls to the bottom unless the user has scrolled up to read older
- *  lines. Lives at the bottom of LiveTradingPage. */
+/** Real-time log panel. The 200-line buffer lives in liveTradingStore — it is
+ *  seeded from the on-disk log file and fed by `live:log` events in
+ *  `subscribeEvents`, so the panel keeps its content across tab switches and
+ *  app restarts. This component only renders and auto-scrolls, staying at the
+ *  bottom unless the user paused to read older lines. */
 export default function LiveLogPanel() {
-  const [lines, setLines] = useState<string[]>([]);
+  const lines = useLiveTradingStore((s) => s.logLines);
+  const clearLogs = useLiveTradingStore((s) => s.clearLogs);
   const [paused, setPaused] = useState(false);
   const [open, setOpen] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const promise = listen<string>("live:log", (e) => {
-      setLines((prev) => {
-        const next = [...prev, e.payload];
-        return next.length > MAX_LINES ? next.slice(-MAX_LINES) : next;
-      });
-    });
-    return () => { promise.then((unlisten) => unlisten()); };
-  }, []);
 
   // Auto-scroll to bottom on new lines unless user paused.
   useEffect(() => {
@@ -76,10 +68,10 @@ export default function LiveLogPanel() {
           <span
             role="button"
             tabIndex={0}
-            onClick={(e) => { e.stopPropagation(); setLines([]); }}
+            onClick={(e) => { e.stopPropagation(); clearLogs(); }}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault(); e.stopPropagation(); setLines([]);
+                e.preventDefault(); e.stopPropagation(); clearLogs();
               }
             }}
             className="text-xs px-2 py-0.5 rounded border border-zinc-700 hover:bg-zinc-800 text-zinc-300 cursor-pointer select-none"

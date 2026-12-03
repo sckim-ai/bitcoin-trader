@@ -28,6 +28,9 @@ export interface IndicatorSet {
   stoch_d: number;
   psy_hour: number;
   psy_day: number;
+  /** V15-ML 학습 모델의 롱 / 숏 목표 비중(0 ~ 1). 시간봉에만 붙고, 신호가 없으면 0. */
+  ml_signal?: number;
+  ml_short_signal?: number;
 }
 
 export interface MarketData {
@@ -46,6 +49,10 @@ export interface TradeRecord {
   sell_signal: string;
   buy_timestamp: string;
   sell_timestamp: string;
+  /** 숏(V15-ML)이면 "short". 숏도 buy_* = 진입(빌려서 매도), sell_* = 청산(되사서 상환)으로 시간순. */
+  side?: "long" | "short";
+  /** 자금 대비 규모. 롱 1, 숏은 v15_short_size. */
+  weight?: number;
 }
 
 export interface DataRange {
@@ -222,7 +229,7 @@ export interface LiveSession {
   real_started_at: string | null;
   last_cycle_ts: string | null;
   last_signal: string | null;
-  current_position: "idle" | "holding";
+  current_position: "idle" | "holding" | "short";
   current_buy_price: number | null;
   current_buy_volume: number | null;
   current_equity: number | null;
@@ -242,14 +249,37 @@ export interface LiveSession {
   notify_discord?: boolean;
   /** Paper 세션 알림을 fan-out할 Upbit 계정 ID 목록. [] = 알림 off. */
   notify_account_ids?: number[];
+  /** 실거래 숏 허용 (V15-ML). 켜면 real 모드에서 숏 신호에 코인빌리기로 실제로 빌려서 판다. */
+  real_short?: boolean;
+  /** 숏 한 건에 빌릴 금액 상한 (KRW). null = 상한 없음. */
+  max_short_krw?: number | null;
   created_at: string;
+}
+
+/** 세션이 만든 코인빌리기 대여 한 건 (끝나지 않은 것만 조회된다). */
+export interface LendingPosition {
+  id: number;
+  session_id: number;
+  lending_uuid: string | null;
+  currency: string;
+  borrowed_volume: number;
+  collateral_krw: number;
+  sold_volume: number;
+  sold_krw: number;
+  /** requested = 빌리기 요청 확인 전, open = 대여 진행 중 */
+  state: "requested" | "open" | "closed" | "failed";
+  opened_at: string;
+  expire_at: string | null;
+  /** 마지막 사이클에 본 LTV (0 ~ 1). */
+  last_ltv: number | null;
 }
 
 export interface LiveTrade {
   id: number;
   session_id: number;
   ts: string;
-  side: "buy" | "sell";
+  /** short = 숏 진입(빌려서 매도), cover = 숏 청산(되사서 상환). 실거래 행은 "실거래 숏 허용" 세션에서만 나온다. */
+  side: "buy" | "sell" | "short" | "cover";
   price: number;
   volume: number;
   fee: number;
@@ -257,6 +287,8 @@ export interface LiveTrade {
   pnl: number | null;
   pnl_pct: number | null;
   is_real: boolean;
+  /** 거래 시점의 계정 스냅샷 (018). null = 계정 없이 real 전환된 구버전 세션. */
+  upbit_account_id: number | null;
 }
 
 export interface CreateSessionArgs {
@@ -284,4 +316,140 @@ export interface TickData {
   change_pct: number;
   volume_24h: number;
   ts_ms: number;
+}
+
+export interface PeriodRow {
+  start: string;
+  end: string;
+  ret: number;
+  bh: number;
+  trades: number;
+  wins: number;
+  max_dd: number;
+}
+
+export interface EquityPoint {
+  ts: string;
+  strategy: number;
+  bh: number;
+}
+
+export interface PeriodSummary {
+  cum: number;
+  bh_cum: number;
+  max_dd: number;
+  bh_max_dd: number;
+  worst: number;
+  best: number;
+  beat: number;
+  up_capture: number | null;
+  down_defense: number | null;
+}
+
+export interface PeriodReport {
+  rows: PeriodRow[];
+  equity: EquityPoint[];
+  summary: PeriodSummary;
+}
+
+// --- Walk-forward (Rust: core::walkforward, models::analysis) ---
+
+/**
+ * 학습 front에서 해를 고르는 규칙. 값 없는 규칙은 소문자 문자열,
+ * WrMatch만 객체 `{ wr_match: { tol, floor } }` — 문자열 "wr_match"는 역직렬화되지 않는다.
+ */
+export type SelectRule =
+  | "p25"
+  | "return"
+  | "robust"
+  | "oos"
+  | "balanced"
+  | "median"
+  | "random"
+  | { wr_match: { tol: number; floor: number } };
+
+/** Rust `OptimizerConfig`. 워크포워드에서는 `min_trades`·`slippage`를 fold마다 덮어쓴다. */
+export interface WalkforwardOptimizerConfig {
+  population_size: number;
+  generations: number;
+  crossover_rate: number;
+  mutation_rate: number;
+  objectives: string[];
+  min_win_rate: number;
+  min_trades: number;
+  min_return: number;
+  patience: number;
+  slippage?: number;
+  /** 숏(코인빌리기 공매도)을 탐색에 포함. V15-ML에만 영향. */
+  allow_short?: boolean;
+}
+
+/** 날짜는 "YYYY-MM-DD". */
+export interface WalkforwardConfig {
+  strategies: string[];
+  market: string;
+  deploy_start: string;
+  end: string;
+  train_months: number;
+  /** 있으면 IS 시작 고정(확장 윈도우, train_months 무시) */
+  anchor: string | null;
+  oos_months: number;
+  test_months: number;
+  repeats: number;
+  optimizer: WalkforwardOptimizerConfig;
+  /** 12개월 기준 최소 거래 수 (fold 학습 개월 수에 비례 환산) */
+  min_trades_per_year: number;
+  select: SelectRule;
+  /** 편도 슬리피지(비율) — 최적화와 운용 평가 양쪽 */
+  slippage: number;
+  warmup_days: number;
+}
+
+/** fold 한 행. ret·bh·max_dd는 비율(0.05 = 5%), repeat·fold_index는 0부터. */
+export interface WalkforwardFoldRow {
+  strategy_key: string;
+  repeat: number;
+  fold_index: number;
+  test_start: string;
+  test_end: string;
+  ret: number;
+  bh: number;
+  trades: number;
+  wins: number;
+  max_dd: number;
+  params: Record<string, number>;
+}
+
+export interface WalkforwardRunSummary {
+  id: number;
+  created_at: string;
+  /** running | completed | cancelled | failed | interrupted */
+  status: string;
+  /** 실행 생성 시 저장한 WalkforwardConfig 원문 JSON */
+  config_json: string;
+  /** fold가 저장된 전략 키(알파벳순) */
+  strategies: string[];
+}
+
+export interface WalkforwardRunDetail {
+  summary: WalkforwardRunSummary;
+  folds: WalkforwardFoldRow[];
+}
+
+/** `wf:progress` — fold 하나가 끝날 때마다. repeat·fold는 0부터. */
+export interface WalkforwardProgressEvent {
+  run_id: number;
+  strategy_key: string;
+  repeat: number;
+  fold: number;
+  total_folds: number;
+  done_units: number;
+  total_units: number;
+}
+
+/** `wf:done` */
+export interface WalkforwardDoneEvent {
+  run_id: number;
+  status: "completed" | "cancelled" | "failed";
+  error: string | null;
 }

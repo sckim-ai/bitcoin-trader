@@ -79,5 +79,5 @@ fn holding_with_ready_keeps_position() {
 #[test]
 fn unknown_position_defaults_to_ready() {
     assert_eq!(resolve_live_signal("buy", 99), "ready");
-    assert_eq!(resolve_live_signal("sell", -1), "ready");
+    assert_eq!(resolve_live_signal("sell", -2), "ready");
 }

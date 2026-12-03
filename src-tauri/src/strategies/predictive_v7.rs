@@ -176,7 +176,7 @@ pub struct PredictiveV7Strategy;
 
 impl Strategy for PredictiveV7Strategy {
     fn name(&self) -> &str {
-        "Predictive Logistic (V7)"
+        "Predictive Logistic (V7) [실험적]"
     }
 
     fn description(&self) -> &str {
@@ -238,6 +238,8 @@ impl Strategy for PredictiveV7Strategy {
                     sell_signal: "v7_exit".into(),
                     buy_timestamp: data[entry_bar].candle.timestamp.to_rfc3339(),
                     sell_timestamp: data[j].candle.timestamp.to_rfc3339(),
+                    side: "long".into(),
+                    weight: 1.0,
                 });
                 result.sell_signals += 1;
                 bar_ret = pnl - 2.0 * fee; // 왕복 수수료 1회
